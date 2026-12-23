@@ -3,59 +3,47 @@ package dev.buddyclip.app
 import android.app.Activity
 import android.content.Intent
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
+import androidx.core.content.IntentCompat
+import java.util.UUID
+import kotlin.concurrent.thread
 
-/**
- * Invisible target for:
- *  - Android Share Sheet (`ACTION_SEND` for plain text and images)
- *  - Android Text Selection floating toolbar (`ACTION_PROCESS_TEXT` -> "Send to PC")
- */
+/** "BuddyClip" in the share sheet, and in the menu that appears over selected text. */
 class ShareReceiveActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
-        val outcome = handleIntent(intent)
-        val msg = when (outcome) {
-            is SendClipOutcome.Sent -> "Sent to ${outcome.targetName}"
-            SendClipOutcome.Empty -> "Nothing to send"
-            SendClipOutcome.Unchanged -> "Already synced"
-            SendClipOutcome.SensitiveSkipped -> "Skipped sensitive content"
-            is SendClipOutcome.Failed -> outcome.reason
+        val app = applicationContext
+        val text = intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString()
+            ?: intent.getStringExtra(Intent.EXTRA_TEXT)
+        val uris: List<Uri> = when (intent.action) {
+            Intent.ACTION_SEND -> listOfNotNull(IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java))
+            Intent.ACTION_SEND_MULTIPLE -> IntentCompat.getParcelableArrayListExtra(intent, Intent.EXTRA_STREAM, Uri::class.java).orEmpty()
+            else -> emptyList()
         }
-        Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show()
-        finish()
+        fun say(message: String) = runOnUiThread { Toast.makeText(app, message, Toast.LENGTH_SHORT).show() }
+        if (uris.isEmpty()) {
+            say((if (text.isNullOrEmpty()) Sent.Empty else SyncRepository.sendText(text)).message())
+            finish()
+            return
+        }
+        // Read before finishing: the permission to read a shared file ends with this activity.
+        thread {
+            say(send(uris))
+            finish()
+        }
     }
 
-    private fun handleIntent(intent: Intent?): SendClipOutcome {
-        if (intent == null) return SendClipOutcome.Empty
-        return when (intent.action) {
-            Intent.ACTION_PROCESS_TEXT -> {
-                val text = intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString()
-                if (text.isNullOrEmpty()) SendClipOutcome.Empty else SyncRepository.sendDirectText(text)
-            }
-            Intent.ACTION_SEND -> {
-                val type = intent.type.orEmpty().lowercase()
-                if (type.startsWith("image/")) {
-                    val uri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
-                    } else {
-                        @Suppress("DEPRECATION")
-                        intent.getParcelableExtra(Intent.EXTRA_STREAM)
-                    }
-                    if (uri == null) {
-                        SendClipOutcome.Empty
-                    } else {
-                        SyncRepository.sendImageUri(this, uri, explicitMime = type)
-                    }
-                } else {
-                    val text = intent.getStringExtra(Intent.EXTRA_TEXT)
-                        ?: intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
-                    if (text.isNullOrEmpty()) SendClipOutcome.Empty else SyncRepository.sendDirectText(text)
-                }
-            }
-            else -> SendClipOutcome.Empty
+    /** One picture is copied everywhere. Anything else goes to one device as files. */
+    private fun send(uris: List<Uri>): String {
+        val items = uris.map { SyncRepository.hold(this, it) ?: return "That can't be read, or is larger than 16 MB" }
+        items.singleOrNull()?.let { if (it.mime.startsWith("image/")) return SyncRepository.share(it.mime, it.bytes).message() }
+        val to = SyncRepository.nearest() ?: SyncRepository.devices.value.firstOrNull { it.canBeam }
+            ?: return "No connected device can take files right now"
+        for (item in items) {
+            val named = if (item.name == null) SyncRepository.Held(item.mime, item.bytes, "Photo.${if (item.mime == "image/png") "png" else "jpg"}") else item
+            SyncRepository.beam(to.id, UUID.randomUUID().toString(), named)
         }
+        return "Sent to ${to.name}"
     }
 }

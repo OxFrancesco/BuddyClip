@@ -8,10 +8,7 @@ import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 
-/**
- * Quick Settings Tile ("Send to PC"): swipe down anywhere on your phone and tap once
- * to encrypt and push your current clipboard straight to your PC over Tailscale.
- */
+/** Quick settings tile: one tap sends the clipboard to every device. */
 class BuddyClipTileService : TileService() {
     override fun onStartListening() {
         super.onStartListening()
@@ -39,20 +36,17 @@ class BuddyClipTileService : TileService() {
 
     private fun refreshTile() {
         val tile = qsTile ?: return
-        val conn = SyncRepository.connection.value
-        val cfg = SyncRepository.config.value
-
-        tile.state = when (conn.phase) {
-            ConnectionPhase.CONNECTED -> Tile.STATE_ACTIVE
-            ConnectionPhase.UNPAIRED -> Tile.STATE_UNAVAILABLE
-            else -> Tile.STATE_INACTIVE
+        val devices = SyncRepository.devices.value
+        tile.state = when {
+            !SyncRepository.config.value.isPaired -> Tile.STATE_UNAVAILABLE
+            devices.isEmpty() -> Tile.STATE_INACTIVE
+            else -> Tile.STATE_ACTIVE
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            tile.subtitle = when (conn.phase) {
-                ConnectionPhase.CONNECTED -> cfg.hostName.ifBlank { "Connected" }
-                ConnectionPhase.CONNECTING -> "Connecting…"
-                ConnectionPhase.UNPAIRED -> "Not paired"
-                else -> "Tap to send"
+            tile.subtitle = when (devices.size) {
+                0 -> "Not connected"
+                1 -> devices[0].name
+                else -> "${devices.size} devices"
             }
         }
         tile.updateTile()

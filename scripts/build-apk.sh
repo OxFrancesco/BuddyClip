@@ -3,7 +3,9 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-"$ROOT_DIR/scripts/build-android-rust.sh"
+# The app's engine is written in Blood: https://github.com/anomalyco/blood
+command -v blood >/dev/null || export PATH="$HOME/.blood/bin:$PATH"
+"$ROOT_DIR/blood/android/build.sh"
 
 if [[ -z "${JAVA_HOME:-}" ]] && command -v mise >/dev/null 2>&1; then
   JAVA_HOME="$(mise where java@zulu-21.54.109.0 2>/dev/null || true)"

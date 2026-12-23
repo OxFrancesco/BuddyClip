@@ -47,10 +47,11 @@ jobs:
         with:
           distribution: zulu
           java-version: "21"
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android
-      - uses: Swatinem/rust-cache@v2
+      - name: Install Blood
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.19/tools/install/install.sh -o install-blood.sh
+          sh install-blood.sh --version 0.0.19
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Install Android NDK 29 & SDK
         run: |
           yes | "${ANDROID_SDK_ROOT:-$ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" \

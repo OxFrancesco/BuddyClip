@@ -1,0 +1,27 @@
+namespace buddyclip.proximity
+
+test "only paired devices recognise a beacon, and only for a while" {
+    let key = buddyclip.crypto.Key { bytes: [3; 32] }
+    let now: u64 = 1_700_000_000_000
+    let mine = beacon(key, "phone", now)
+    assert mine.len() == 36
+    assert accepted(key, "phone", now + SLOT_MS)[0] == mine
+    for a in accepted(key, "phone", now + 3 * SLOT_MS) { assert a != mine }
+    for a in accepted(key, "laptop", now) { assert a != mine }
+    for a in accepted(buddyclip.crypto.Key { bytes: [4; 32] }, "phone", now) { assert a != mine }
+}
+
+test "near is steady, picks the closest, and wears off" {
+    let t = Tracker {}
+    let now: u64 = 0
+    for _ in 0..20u64 {
+        now += 100
+        let _ = t.hear("desk", -56, now)
+        let _ = t.hear("hand", -42, now)
+    }
+    assert (t.nearest(now) ?? Closeness { device_id: "", level: 0.0, near: false }).device_id == "hand"
+    // One bad reading must not drop it.
+    assert (t.hear("hand", -76, now + 100) ?? Closeness { device_id: "", level: 0.0, near: false }).near
+    assert t.nearest(now + 100 + STALE_MS + 1) is .None
+    assert t.hear("hand", 127, now) is .None
+}

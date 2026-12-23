@@ -20,13 +20,11 @@ class CopyClipActivity : Activity() {
         if (!hasFocus || handled) return
         handled = true
 
-        val latest = SyncRepository.latestRemoteClip()
-        val msg = if (latest == null) {
-            "No clip received yet"
-        } else if (SyncRepository.writeClipToSystemClipboard(this, latest)) {
-            "Copied from ${latest.originName}"
-        } else {
-            "Could not write to clipboard"
+        val latest = SyncRepository.history.value.firstOrNull { it.isText || it.isImage }
+        val msg = when {
+            latest == null -> "Nothing has arrived yet"
+            SyncRepository.copy(this, latest) -> "Copied from ${latest.originName}"
+            else -> "Android didn't allow the copy"
         }
         Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show()
         finish()

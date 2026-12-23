@@ -1,0 +1,12 @@
+namespace buddyclip.pairing
+
+test "a code survives the trip, and bad ones are refused" {
+    let key = buddyclip.crypto.Key { bytes: [200; 32] }
+    let code = write(key, "100.64.0.9:9455", "Mac di casa è")
+    let p = read(code) ?? Pairing { key, address: "", name: "" }
+    assert p.address == "100.64.0.9:9455" && p.name == "Mac di casa è" && p.key.text() == key.text()
+    assert read("buddyclip://pair?v=1&k=${key.text()}&h=192.168.1.4&p=9455") is .None
+    assert read("buddyclip://pair?v=1&k=short&h=100.64.0.9&p=9455") is .None
+    assert read("https://example.com") is .None
+    assert buddyclip.qr.encode(code) is .Some(_)
+}

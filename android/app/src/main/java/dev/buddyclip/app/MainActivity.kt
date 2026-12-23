@@ -1,1077 +1,498 @@
+@file:OptIn(ExperimentalMaterial3Api::class)
+
 package dev.buddyclip.app
 
 import android.Manifest
+import android.content.ContentUris
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.MediaStore
 import android.text.format.DateUtils
-import android.widget.Toast
+import android.util.Size
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.Send
-import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.ContentPasteGo
-import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.LinkOff
-import androidx.compose.material.icons.rounded.QrCodeScanner
-import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material.icons.rounded.Tune
-import androidx.compose.material.icons.rounded.WarningAmber
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilledTonalIconButton
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Surface
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Switch
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
-import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
-import kotlinx.coroutines.launch
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.qrcode.QRCodeWriter
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
-    private var autoSyncedThisFocus = false
+    private lateinit var nearby: Nearby
+    private var sentThisVisit = false
+    private var note by mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-
-        handleDeepLink(intent)
-
-        if (SyncRepository.config.value.isPaired && !SyncRepository.connection.value.serviceRunning) {
-            BuddyClipSyncService.startOrRestart(this)
-        }
-
+        nearby = Nearby(applicationContext)
+        BuddyClipSyncService.start(this)
+        openCode(intent)
         setContent {
-            BuddyClipTheme {
-                BuddyClipScreen(
-                    onSendClipboard = { sendLocalClipboardNow(skipIfUnchanged = false) },
-                )
+            BuddyTheme {
+                App(note, { note = it }, sendClipboard = { note = SyncRepository.sendClipboard(this, onlyIfNew = false).message() }, feel = { nearby.start() })
             }
         }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        handleDeepLink(intent)
+        openCode(intent)
     }
 
-    override fun onResume() {
-        super.onResume()
-        autoSyncedThisFocus = false
+    private fun openCode(intent: Intent?) {
+        val link = intent?.dataString ?: return
+        if (link.startsWith("buddyclip://pair?")) note = pair(link)
     }
 
+    override fun onStart() {
+        super.onStart()
+        sentThisVisit = false
+        nearby.start()
+    }
+
+    override fun onStop() {
+        nearby.stop()
+        super.onStop()
+    }
+
+    /** Android lets an app read the clipboard only while it is in front. */
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (!hasFocus || autoSyncedThisFocus) return
-        autoSyncedThisFocus = true
-        val cfg = SyncRepository.config.value
-        if (cfg.isPaired && cfg.autoSyncOnOpen) {
-            val outcome = SyncRepository.readSystemClipboardAndSend(this, skipIfUnchanged = true)
-            if (outcome is SendClipOutcome.Sent) {
-                Toast.makeText(
-                    applicationContext,
-                    "Auto-synced clipboard to ${outcome.targetName}",
-                    Toast.LENGTH_SHORT,
-                ).show()
-            }
+        if (!hasFocus || sentThisVisit) return
+        sentThisVisit = true
+        val c = SyncRepository.config.value
+        if (c.isPaired && c.autoSyncOnOpen) {
+            val sent = SyncRepository.sendClipboard(this, onlyIfNew = true)
+            if (sent is Sent.To) note = sent.message()
         }
     }
-
-    private fun handleDeepLink(intent: Intent?) {
-        val data = intent?.dataString ?: return
-        if (!data.startsWith("buddyclip://pair?")) return
-        val parsed = BuddyClipNative.parsePairingUri(data)
-        if (parsed.ok && parsed.host != null && parsed.key != null) {
-            val current = SyncRepository.config.value
-            SyncRepository.updateConfig(
-                current.copy(
-                    host = parsed.host,
-                    port = parsed.port ?: 9455,
-                    hostName = parsed.hostName ?: parsed.host,
-                    keyBase64 = parsed.key,
-                ),
-            )
-            Toast.makeText(
-                applicationContext,
-                "Paired with ${parsed.hostName ?: parsed.host} (${parsed.fingerprint})",
-                Toast.LENGTH_LONG,
-            ).show()
-        }
-    }
-
-    private fun sendLocalClipboardNow(skipIfUnchanged: Boolean): SendClipOutcome =
-        SyncRepository.readSystemClipboardAndSend(this, skipIfUnchanged = skipIfUnchanged)
 }
 
-@Composable
-private fun BuddyClipTheme(content: @Composable () -> Unit) {
-    // oddofrancesco.com/design dark palette: pure black (#000000), coral (#D6544B), crisp white (#FFFFFF)
-    val scheme = darkColorScheme(
-        primary = Color(0xFFD6544B),
-        onPrimary = Color(0xFF000000),
-        primaryContainer = Color(0xFF2B1412),
-        onPrimaryContainer = Color(0xFFD6544B),
-        secondary = Color(0xFFD6544B),
-        onSecondary = Color(0xFF000000),
-        secondaryContainer = Color(0xFF1C1C17),
-        onSecondaryContainer = Color(0xFFFFFFFF),
-        background = Color(0xFF000000),
-        onBackground = Color(0xFFFFFFFF),
-        surface = Color(0xFF000000),
-        onSurface = Color(0xFFFFFFFF),
-        surfaceVariant = Color(0xFF141414),
-        onSurfaceVariant = Color(0xFFA3A3A3),
-        surfaceContainer = Color(0xFF0E0E0E),
-        surfaceContainerHigh = Color(0xFF141414),
-        outline = Color(0xFF222222),
-        outlineVariant = Color(0xFF222222),
-    )
-    MaterialTheme(colorScheme = scheme, content = content)
+private fun pair(code: String): String {
+    val a = SyncRepository.pair(code)
+    return if (a.ok) "Connected to ${a.name}" else "That isn't a BuddyClip code"
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+private enum class Sheet { Settings, Code }
+
 @Composable
-private fun BuddyClipScreen(
-    onSendClipboard: () -> SendClipOutcome,
-) {
-    val context = LocalContext.current
+private fun App(note: String?, say: (String?) -> Unit, sendClipboard: () -> Unit, feel: () -> Unit) {
     val config by SyncRepository.config.collectAsState()
-    val connection by SyncRepository.connection.collectAsState()
+    val hand = rememberBeamHand()
+    var sheet by rememberSaveable { mutableStateOf<Sheet?>(null) }
+    var scanning by rememberSaveable { mutableStateOf(false) }
+    val context = LocalContext.current
+
+    val camera = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        if (it) scanning = true else say("Allow the camera to scan a code")
+    }
+    val scan = {
+        if (granted(context, Manifest.permission.CAMERA)) scanning = true else camera.launch(Manifest.permission.CAMERA)
+    }
+    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { feel() }
+    LaunchedEffect(config.isPaired) {
+        if (!config.isPaired) return@LaunchedEffect
+        val wanted = buildList {
+            addAll(Nearby.permissions)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) add(Manifest.permission.POST_NOTIFICATIONS)
+        }.filterNot { granted(context, it) }
+        if (wanted.isEmpty()) feel() else ask.launch(wanted.toTypedArray())
+    }
+    LaunchedEffect(hand.message) {
+        hand.message?.let(say)
+        hand.message = null
+    }
+    LaunchedEffect(note) {
+        if (note != null) {
+            delay(2_600)
+            say(null)
+        }
+    }
+
+    Box(Modifier.fillMaxSize().background(Look.colors.background)) {
+        Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
+            Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 6.dp).height(56.dp), verticalAlignment = Alignment.CenterVertically) {
+                Words("BuddyClip", Modifier.weight(1f), Type.Page)
+                if (config.isPaired) IconAction(Glyph.Settings, "Settings") { sheet = Sheet.Settings }
+            }
+            if (config.isPaired) Home(hand, sendClipboard) else Welcome(scan, { SyncRepository.startGroup(); sheet = Sheet.Code }, { say(pair(it)) })
+        }
+        BeamLayer(hand)
+        Note(note, Modifier.align(Alignment.BottomCenter))
+    }
+
+    if (scanning) QrScannerDialog(onScanned = { scanning = false; say(pair(it)) }, onDismiss = { scanning = false })
+    when (sheet) {
+        Sheet.Settings -> Bottom({ sheet = null }) { SettingsSheet(config, { sheet = Sheet.Code }, { sheet = null; scan() }, { sheet = null }) }
+        Sheet.Code -> Bottom({ sheet = null }) { CodeSheet(config) }
+        null -> {}
+    }
+}
+
+@Composable
+private fun Note(text: String?, modifier: Modifier) {
+    var last by remember { mutableStateOf("") }
+    if (text != null) last = text
+    AnimatedVisibility(text != null, modifier.navigationBarsPadding().padding(bottom = 76.dp), fadeIn(tween(200)), fadeOut(tween(120))) {
+        Box(Modifier.padding(horizontal = 16.dp).clip(Corner).background(Look.colors.popover).border(1.dp, Look.colors.border, Corner).padding(horizontal = 14.dp, vertical = 10.dp)) {
+            Words(last, style = Type.Label)
+        }
+    }
+}
+
+@Composable
+private fun Welcome(scan: () -> Unit, startHere: () -> Unit, paste: (String) -> Unit) {
+    var code by rememberSaveable { mutableStateOf("") }
+    Column(Modifier.fillMaxSize().padding(16.dp).widthIn(max = 480.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Words("Copy on one device, paste on another. Every device needs BuddyClip and Tailscale.", color = Look.colors.mutedForeground)
+        Spacer(Modifier.height(8.dp))
+        Action("Scan a code from another device", scan, Modifier.fillMaxWidth(), Kind.Primary)
+        Action("This is my first device", startHere, Modifier.fillMaxWidth())
+        Spacer(Modifier.height(8.dp))
+        Field(code, { code = it }, "Or paste a code")
+        if (code.isNotBlank()) Action("Connect", { paste(code) }, Modifier.fillMaxWidth())
+    }
+}
+
+private enum class Tab(val label: String) { Clipboard("Clipboard"), Photos("Photos"), Files("Files") }
+
+@Composable
+private fun Home(hand: BeamHand, sendClipboard: () -> Unit) {
+    var tab by rememberSaveable { mutableStateOf(Tab.Clipboard) }
+    var files by rememberSaveable { mutableStateOf(emptyList<Uri>()) }
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { files = (it + files).distinct() }
+    Column(Modifier.fillMaxSize()) {
+        Devices(hand)
+        Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp).fillMaxWidth().clip(Corner).background(Look.colors.secondary).padding(3.dp)) {
+            for (t in Tab.entries) {
+                val on = t == tab
+                val fill by animateColorAsState(if (on) Look.colors.background else Color.Transparent, tween(180, easing = Look.EaseOut), label = "tab")
+                Box(
+                    Modifier.weight(1f).clip(Corner).background(fill).clickable(role = Role.Tab) { tab = t }.height(38.dp),
+                    contentAlignment = Alignment.Center,
+                ) { Words(t.label, style = Type.Label, color = if (on) Look.colors.foreground else Look.colors.mutedForeground) }
+            }
+        }
+        Box(Modifier.weight(1f)) {
+            when (tab) {
+                Tab.Clipboard -> Clips(hand)
+                Tab.Photos -> Photos(hand)
+                Tab.Files -> Files(hand, files)
+            }
+        }
+        when (tab) {
+            Tab.Clipboard -> Action("Send my clipboard", sendClipboard, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp), Kind.Primary)
+            Tab.Files -> Action("Choose files", { pick.launch(arrayOf("*/*")) }, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp), Kind.Primary)
+            Tab.Photos -> {}
+        }
+    }
+}
+
+/** Who is connected. The one an item will go to stands out; holding the phone close picks it. */
+@Composable
+private fun Devices(hand: BeamHand) {
+    val devices by SyncRepository.devices.collectAsState()
+    val address by SyncRepository.address.collectAsState()
+    val near by SyncRepository.near.collectAsState()
+    val config by SyncRepository.config.collectAsState()
+    val context = LocalContext.current
+    val c = Look.colors
+    if (devices.isEmpty()) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp).height(48.dp), verticalAlignment = Alignment.CenterVertically) {
+            val off = address == null
+            val name = config.hostName.ifBlank { config.known.firstOrNull()?.name ?: "another device" }
+            Words(if (off) "Tailscale is off" else "Looking for $name", Modifier.weight(1f), color = if (off) c.warning else c.mutedForeground)
+            if (off) {
+                Action("Turn on", {
+                    val open = context.packageManager.getLaunchIntentForPackage("com.tailscale.ipn")
+                        ?: Intent(Intent.ACTION_VIEW, Uri.parse("https://tailscale.com/download/android"))
+                    context.startActivity(open)
+                })
+            }
+        }
+        return
+    }
+    val aim = remember(near, devices, hand.chosen) { hand.aim() }
+    Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 2.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        for (d in devices) {
+            val on = d.id == aim?.id
+            val close = near[d.id]?.near == true
+            Row(
+                Modifier.clip(Corner).background(if (on) c.secondary else Color.Transparent).border(1.dp, if (on) Color.Transparent else c.border, Corner)
+                    .clickable(enabled = d.canBeam, role = Role.RadioButton) { hand.chosen = d.id }.height(44.dp).padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Mark(if (d.platform == "android" || d.platform == "ios") Glyph.Phone else Glyph.Laptop, size = 18.dp)
+                Words(d.name, Modifier.widthIn(max = 180.dp), Type.Label, lines = 1)
+                if (close) Words("Nearby", style = Type.Small, color = c.success)
+                if (!d.canBeam) Words("Needs an update", style = Type.Small, color = c.metaForeground)
+            }
+        }
+    }
+}
+
+@Composable
+private fun Clips(hand: BeamHand) {
     val history by SyncRepository.history.collectAsState()
-
-    val snackbarHostState = remember { SnackbarHostState() }
-    val scope = rememberCoroutineScope()
-
-    var showQrScanner by remember { mutableStateOf(false) }
-    var showPairDialog by remember { mutableStateOf(false) }
-    var showSettingsDialog by remember { mutableStateOf(false) }
-
-    val notifPermLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission(),
-    ) {}
-
-    val cameraPermLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission(),
-    ) { granted ->
-        if (granted) {
-            showQrScanner = true
-        } else {
-            scope.launch { snackbarHostState.showSnackbar("Camera permission denied — paste the pairing URI instead.") }
-        }
+    val context = LocalContext.current
+    if (history.isEmpty()) {
+        Empty("Copy something on any of your devices and it shows up here.")
+        return
     }
-
-    LaunchedEffect(Unit) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val granted = ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.POST_NOTIFICATIONS,
-            ) == PackageManager.PERMISSION_GRANTED
-            if (!granted) {
-                notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-            }
-        }
-    }
-
-    fun launchScanner() {
-        val granted = ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.CAMERA,
-        ) == PackageManager.PERMISSION_GRANTED
-        if (granted) {
-            showQrScanner = true
-        } else {
-            cameraPermLauncher.launch(Manifest.permission.CAMERA)
-        }
-    }
-
-    fun applyPairingUri(uri: String) {
-        val parsed = BuddyClipNative.parsePairingUri(uri.trim())
-        if (parsed.ok && parsed.host != null && parsed.key != null) {
-            SyncRepository.updateConfig(
-                config.copy(
-                    host = parsed.host,
-                    port = parsed.port ?: 9455,
-                    hostName = parsed.hostName ?: parsed.host,
-                    keyBase64 = parsed.key,
-                ),
-            )
-            scope.launch {
-                snackbarHostState.showSnackbar(
-                    "Paired with ${parsed.hostName ?: parsed.host} · Key ${parsed.fingerprint}",
-                )
-            }
-        } else {
-            scope.launch {
-                snackbarHostState.showSnackbar(parsed.error ?: "Invalid buddyclip pairing URI")
-            }
-        }
-    }
-
-    Scaffold(
-        snackbarHost = { SnackbarHost(snackbarHostState) },
-        topBar = {
-            TopAppBar(
-                title = {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.Send,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(20.dp),
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            text = "BuddyClip",
-                            fontWeight = FontWeight.SemiBold,
-                        )
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 8.dp)) {
+        items(history, key = { it.id }) { clip ->
+            val picture = remember(clip.id) { if (clip.isImage) decode(clip.payload, 512) else null }
+            val item = remember(clip.id) { Item(picture) { SyncRepository.Held(clip.mimeType, clip.payload, clip.fileName) } }
+            Column(Modifier.clickable { SyncRepository.copy(context, clip); hand.message = "Copied" }.beamable(hand, item).padding(horizontal = 16.dp, vertical = 12.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    if (picture != null) {
+                        Image(picture.asImageBitmap(), "Picture", Modifier.size(56.dp).clip(Corner), contentScale = ContentScale.Crop)
+                    } else if (clip.fileName != null) {
+                        Mark(Glyph.File, size = 22.dp)
                     }
-                },
-                actions = {
-                    if (config.isPaired) {
-                        IconButton(onClick = { BuddyClipNative.nativeTriggerReconnect() }) {
-                            Icon(Icons.Rounded.Refresh, contentDescription = "Reconnect")
-                        }
-                    }
-                    IconButton(onClick = { showPairDialog = true }) {
-                        Icon(Icons.Rounded.QrCodeScanner, contentDescription = "Pair PC")
-                    }
-                    IconButton(onClick = { showSettingsDialog = true }) {
-                        Icon(Icons.Rounded.Settings, contentDescription = "Settings")
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = Color.Transparent,
-                ),
-            )
-        },
-    ) { padding ->
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-            item {
-                ConnectionHeroCard(
-                    config = config,
-                    connection = connection,
-                    onToggleService = { enabled ->
-                        if (enabled) BuddyClipSyncService.startOrRestart(context)
-                        else BuddyClipSyncService.stop(context)
-                    },
-                    onScanQr = { launchScanner() },
-                    onManualPair = { showPairDialog = true },
-                )
-            }
-
-            if (config.isPaired) {
-                item {
-                    QuickActionsRow(
-                        hasRemoteClip = SyncRepository.latestRemoteClip() != null,
-                        onSend = {
-                            val res = onSendClipboard()
-                            val msg = when (res) {
-                                is SendClipOutcome.Sent -> "Encrypted & sent to ${res.targetName}"
-                                SendClipOutcome.Empty -> "Android clipboard is empty"
-                                SendClipOutcome.Unchanged -> "Clipboard already synced"
-                                SendClipOutcome.SensitiveSkipped -> "Skipped sensitive clipboard item"
-                                is SendClipOutcome.Failed -> res.reason
-                            }
-                            scope.launch { snackbarHostState.showSnackbar(msg) }
-                        },
-                        onCopyLatest = {
-                            val latest = SyncRepository.latestRemoteClip()
-                            val msg = if (latest == null) {
-                                "No clip received from PC yet"
-                            } else if (SyncRepository.writeClipToSystemClipboard(context, latest)) {
-                                "Copied clip from ${latest.originName}"
-                            } else {
-                                "Could not copy to clipboard"
-                            }
-                            scope.launch { snackbarHostState.showSnackbar(msg) }
-                        },
-                    )
-                }
-
-                if (connection.phase == ConnectionPhase.DISCONNECTED || connection.phase == ConnectionPhase.ERROR) {
-                    item {
-                        TailnetTroubleshootingCard(port = config.port, detail = connection.detail)
-                    }
-                }
-
-                item {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = "Live History (RAM-only)",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        if (history.isNotEmpty()) {
-                            TextButton(onClick = { SyncRepository.clearHistory() }) {
-                                Icon(
-                                    Icons.Rounded.DeleteOutline,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                                Spacer(Modifier.width(4.dp))
-                                Text("Clear")
-                            }
-                        }
-                    }
-                }
-
-                if (history.isEmpty()) {
-                    item {
-                        Surface(
-                            shape = RoundedCornerShape(18.dp),
-                            color = MaterialTheme.colorScheme.surfaceContainer,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(24.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                            ) {
-                                Text(
-                                    text = "Ready for encrypted sync",
-                                    style = MaterialTheme.typography.titleSmall,
-                                )
-                                Spacer(Modifier.height(6.dp))
-                                Text(
-                                    text = "Copy anything on your PC (Ctrl+C) and it will arrive here automatically over your tailnet.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        }
-                    }
-                } else {
-                    items(history, key = { it.id }) { clip ->
-                        ClipHistoryCard(
-                            clip = clip,
-                            onCopy = {
-                                val ok = SyncRepository.writeClipToSystemClipboard(context, clip)
-                                scope.launch {
-                                    snackbarHostState.showSnackbar(
-                                        if (ok) "Copied to clipboard" else "Copy failed",
-                                    )
-                                }
-                            },
-                            onResend = {
-                                val res = SyncRepository.resendClip(clip)
-                                val msg = when (res) {
-                                    is SendClipOutcome.Sent -> "Re-sent to ${res.targetName}"
-                                    is SendClipOutcome.Failed -> res.reason
-                                    else -> "Sent"
-                                }
-                                scope.launch { snackbarHostState.showSnackbar(msg) }
-                            },
-                        )
+                    Column(Modifier.weight(1f)) {
+                        Words(clip.preview(240), lines = 3)
+                        Words("${clip.originName}, ${ago(clip.createdAtMs)}", Modifier.padding(top = 3.dp), Type.Small, Look.colors.metaForeground, lines = 1)
                     }
                 }
             }
-
-            item { Spacer(Modifier.height(24.dp)) }
+            Box(Modifier.fillMaxWidth().padding(start = 16.dp).height(1.dp).background(Look.colors.border))
         }
-    }
-
-    if (showQrScanner) {
-        QrScannerDialog(
-            onScanned = { uri ->
-                showQrScanner = false
-                applyPairingUri(uri)
-            },
-            onDismiss = { showQrScanner = false },
-        )
-    }
-
-    if (showPairDialog) {
-        PairingDialog(
-            initialConfig = config,
-            onScanQr = {
-                showPairDialog = false
-                launchScanner()
-            },
-            onApplyUri = { uri ->
-                showPairDialog = false
-                applyPairingUri(uri)
-            },
-            onSaveManual = { host, port, hostName, keyB64 ->
-                showPairDialog = false
-                SyncRepository.updateConfig(
-                    config.copy(
-                        host = host.trim(),
-                        port = port,
-                        hostName = hostName.trim().ifBlank { host.trim() },
-                        keyBase64 = keyB64.trim(),
-                    ),
-                )
-            },
-            onDismiss = { showPairDialog = false },
-        )
-    }
-
-    if (showSettingsDialog) {
-        SettingsDialog(
-            config = config,
-            fingerprint = connection.fingerprint,
-            onUpdate = { updated ->
-                SyncRepository.updateConfig(updated, restartServiceIfPaired = false)
-            },
-            onUnpair = {
-                showSettingsDialog = false
-                SyncRepository.unpair()
-                scope.launch { snackbarHostState.showSnackbar("Unpaired and wiped local key") }
-            },
-            onDismiss = { showSettingsDialog = false },
-        )
     }
 }
 
+private fun ago(ms: Long): String =
+    if (System.currentTimeMillis() - ms < 60_000) "just now" else DateUtils.getRelativeTimeSpanString(ms, System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS).toString()
+
+private fun decode(bytes: ByteArray, max: Int): Bitmap? = runCatching {
+    val size = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, size)
+    var step = 1
+    while (maxOf(size.outWidth, size.outHeight) / (step * 2) >= max) step *= 2
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = step })
+}.getOrNull()
+
+private val photoPermissions: Array<String> = when {
+    Build.VERSION.SDK_INT >= 34 -> arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
+    Build.VERSION.SDK_INT >= 33 -> arrayOf(Manifest.permission.READ_MEDIA_IMAGES)
+    else -> arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+}
+
+private fun granted(context: Context, p: String) = ContextCompat.checkSelfPermission(context, p) == PackageManager.PERMISSION_GRANTED
+
 @Composable
-private fun ConnectionHeroCard(
-    config: BuddyClipConfig,
-    connection: ConnectionUiState,
-    onToggleService: (Boolean) -> Unit,
-    onScanQr: () -> Unit,
-    onManualPair: () -> Unit,
-) {
-    val statusLabel = when (connection.phase) {
-        ConnectionPhase.CONNECTED -> "Connected"
-        ConnectionPhase.CONNECTING -> "Connecting…"
-        ConnectionPhase.DISCONNECTED -> "Reconnecting…"
-        ConnectionPhase.ERROR -> "Disconnected"
-        ConnectionPhase.STOPPED -> "Paused"
-        ConnectionPhase.UNPAIRED -> "Not Paired"
+private fun Photos(hand: BeamHand) {
+    val context = LocalContext.current
+    var round by remember { mutableIntStateOf(0) }
+    val allowed = remember(round) { photoPermissions.any { granted(context, it) } }
+    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { round++ }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { round++ }
+    if (!allowed) {
+        Column(Modifier.fillMaxSize().padding(16.dp)) {
+            Words("Your recent photos appear here, ready to drag to another device.", color = Look.colors.mutedForeground)
+            Action("Show my photos", { ask.launch(photoPermissions) }, Modifier.padding(top = 8.dp), Kind.Primary)
+        }
+        return
     }
-
-    val peerName = config.hostName.ifBlank { "PC" }
-    val subtitle = when {
-        !config.isPaired -> "Scan your PC QR code to pair"
-        connection.phase == ConnectionPhase.CONNECTED -> peerName
-        connection.phase == ConnectionPhase.STOPPED -> peerName
-        connection.phase == ConnectionPhase.CONNECTING -> peerName
-        else -> "Waiting for $peerName"
-    }
-
-    Card(
-        shape = RoundedCornerShape(22.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-        ),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(modifier = Modifier.padding(18.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                    Text(
-                        text = statusLabel,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                        text = subtitle,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                if (config.isPaired) {
-                    Switch(
-                        checked = connection.serviceRunning,
-                        onCheckedChange = onToggleService,
-                    )
-                }
-            }
-
-            if (!config.isPaired) {
-                Spacer(Modifier.height(14.dp))
-                Text(
-                    text = "Run `buddyclip init` on your PC to generate a 256-bit key and QR code. Traffic stays strictly inside your Tailscale tailnet.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Spacer(Modifier.height(14.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Button(
-                        onClick = onScanQr,
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text("Scan QR")
-                    }
-                    OutlinedButton(
-                        onClick = onManualPair,
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Text("Paste URI")
-                    }
-                }
+    val photos by produceState(emptyList<Uri>(), round) { value = withContext(Dispatchers.IO) { recentPhotos(context) } }
+    LazyVerticalGrid(GridCells.Adaptive(108.dp), Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp, 4.dp, 16.dp, 16.dp), verticalArrangement = Arrangement.spacedBy(6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        items(photos, key = { it.toString() }) { uri ->
+            val picture by produceState<Bitmap?>(null, uri) { value = withContext(Dispatchers.IO) { thumbnail(context, uri) } }
+            val item = remember(uri, picture) { Item(picture) { SyncRepository.hold(context, uri) } }
+            Box(Modifier.aspectRatio(1f).clip(Corner).background(Look.colors.secondary).beamable(hand, item).semantics { contentDescription = "Photo" }) {
+                picture?.let { Image(it.asImageBitmap(), null, Modifier.fillMaxSize().alpha(if (hand.held === item) 0.35f else 1f), contentScale = ContentScale.Crop) }
             }
         }
     }
 }
 
+private fun recentPhotos(context: Context): List<Uri> = runCatching {
+    val at = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+    context.contentResolver.query(at, arrayOf(MediaStore.Images.Media._ID), null, null, "${MediaStore.Images.Media.DATE_ADDED} DESC")!!.use { c ->
+        buildList { while (c.moveToNext() && size < 120) add(ContentUris.withAppendedId(at, c.getLong(0))) }
+    }
+}.getOrDefault(emptyList())
+
+private fun thumbnail(context: Context, uri: Uri): Bitmap? = runCatching {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        context.contentResolver.loadThumbnail(uri, Size(360, 360), null)
+    } else {
+        context.contentResolver.openInputStream(uri)!!.use { decode(it.readBytes(), 360) }
+    }
+}.getOrNull()?.let { if (it.config == Bitmap.Config.HARDWARE) it.copy(Bitmap.Config.ARGB_8888, false) else it }
+
 @Composable
-private fun QuickActionsRow(
-    hasRemoteClip: Boolean,
-    onSend: () -> Unit,
-    onCopyLatest: () -> Unit,
-) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        Button(
-            onClick = onSend,
-            modifier = Modifier
-                .weight(1f)
-                .height(52.dp),
-            shape = RoundedCornerShape(16.dp),
-        ) {
-            Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(Modifier.width(8.dp))
-            Text("Send Clipboard")
-        }
-        FilledTonalButton(
-            onClick = onCopyLatest,
-            enabled = hasRemoteClip,
-            modifier = Modifier
-                .weight(1f)
-                .height(52.dp),
-            shape = RoundedCornerShape(16.dp),
-        ) {
-            Icon(Icons.Rounded.ContentPasteGo, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(Modifier.width(8.dp))
-            Text("Copy Latest")
+private fun Files(hand: BeamHand, files: List<Uri>) {
+    val context = LocalContext.current
+    if (files.isEmpty()) {
+        Empty("Choose files up to 16 MB, then hold one and drag it off the side of the screen.")
+        return
+    }
+    LazyColumn(Modifier.fillMaxSize()) {
+        items(files, key = { it.toString() }) { uri ->
+            val name = remember(uri) { SyncRepository.nameOf(context, uri) }
+            val item = remember(uri) { Item(null) { SyncRepository.hold(context, uri) } }
+            Row(Modifier.fillMaxWidth().beamable(hand, item).padding(horizontal = 16.dp).height(56.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Mark(Glyph.File, size = 22.dp)
+                Words(name, lines = 1)
+            }
+            Box(Modifier.fillMaxWidth().padding(start = 50.dp).height(1.dp).background(Look.colors.border))
         }
     }
 }
 
 @Composable
-private fun TailnetTroubleshootingCard(port: Int, detail: String) {
-    Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.35f),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Row(
-            modifier = Modifier.padding(14.dp),
-            verticalAlignment = Alignment.Top,
-        ) {
-            Icon(
-                Icons.Rounded.WarningAmber,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.error,
-                modifier = Modifier.size(20.dp),
-            )
-            Spacer(Modifier.width(10.dp))
-            Column {
-                Text(
-                    text = "Tailnet connection check",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    text = "1. Confirm Tailscale VPN is ON on this phone.\n" +
-                        "2. Confirm `buddyclip daemon` is running on your PC.\n" +
-                        "3. If this phone is a tagged Tailscale device, ensure your ACL allows TCP port $port.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                if (detail.isNotBlank()) {
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = detail,
-                        style = MaterialTheme.typography.labelSmall,
-                        fontFamily = FontFamily.Monospace,
-                        color = MaterialTheme.colorScheme.error,
-                    )
-                }
-            }
-        }
-    }
-}
+private fun Empty(text: String) = Box(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 12.dp)) { Words(text, color = Look.colors.mutedForeground) }
 
 @Composable
-private fun SeamlessShortcutsTipCard() {
-    Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(modifier = Modifier.padding(14.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    Icons.Rounded.Tune,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(16.dp),
-                )
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    text = "1-Tap Phone → PC Shortcuts",
-                    style = MaterialTheme.typography.labelLarge,
-                )
-            }
-            Spacer(Modifier.height(6.dp))
-            Text(
-                text = "• Highlight text anywhere → tap \"Send to PC (BuddyClip)\"\n" +
-                    "• Share any link or photo → pick BuddyClip\n" +
-                    "• Add the \"Send to PC\" Quick Settings tile or tap \"Send Clipboard\" in the notification",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-    }
-}
-
-@Composable
-private fun ClipHistoryCard(
-    clip: UiClipItem,
-    onCopy: () -> Unit,
-    onResend: () -> Unit,
-) {
-    val relativeTime = remember(clip.createdAtMs) {
-        DateUtils.getRelativeTimeSpanString(
-            clip.createdAtMs,
-            System.currentTimeMillis(),
-            DateUtils.SECOND_IN_MILLIS,
-            DateUtils.FORMAT_ABBREV_RELATIVE,
-        ).toString()
-    }
-
-    val imageBitmap = remember(clip.id) {
-        if (clip.isImage) {
-            runCatching {
-                BitmapFactory.decodeByteArray(clip.payload, 0, clip.payload.size)?.asImageBitmap()
-            }.getOrNull()
-        } else {
-            null
-        }
-    }
-
-    Card(
-        shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(modifier = Modifier.padding(14.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = if (clip.isFromLocal) {
-                            MaterialTheme.colorScheme.secondaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.primaryContainer
-                        },
-                    ) {
-                        Text(
-                            text = if (clip.isFromLocal) "Sent · ${clip.originName}" else clip.originName,
-                            style = MaterialTheme.typography.labelSmall,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                        )
-                    }
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = relativeTime,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    FilledTonalIconButton(
-                        onClick = onCopy,
-                        modifier = Modifier.size(34.dp),
-                    ) {
-                        Icon(
-                            Icons.Rounded.ContentCopy,
-                            contentDescription = "Copy",
-                            modifier = Modifier.size(16.dp),
-                        )
-                    }
-                    FilledTonalIconButton(
-                        onClick = onResend,
-                        modifier = Modifier.size(34.dp),
-                    ) {
-                        Icon(
-                            Icons.AutoMirrored.Rounded.Send,
-                            contentDescription = "Send to PC",
-                            modifier = Modifier.size(16.dp),
-                        )
-                    }
-                }
-            }
-
-            Spacer(Modifier.height(10.dp))
-
-            if (imageBitmap != null) {
-                Image(
-                    bitmap = imageBitmap,
-                    contentDescription = "Synced image",
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(160.dp)
-                        .clip(RoundedCornerShape(12.dp)),
-                )
-            } else {
-                Text(
-                    text = clip.textValue ?: clip.preview(200),
-                    style = MaterialTheme.typography.bodyMedium,
-                    maxLines = 4,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun PairingDialog(
-    initialConfig: BuddyClipConfig,
-    onScanQr: () -> Unit,
-    onApplyUri: (String) -> Unit,
-    onSaveManual: (host: String, port: Int, hostName: String, keyB64: String) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    var uriText by remember { mutableStateOf("") }
-    var host by remember { mutableStateOf(initialConfig.host) }
-    var portText by remember { mutableStateOf(initialConfig.port.toString()) }
-    var hostName by remember { mutableStateOf(initialConfig.hostName) }
-    var keyOrPass by remember { mutableStateOf(initialConfig.keyBase64) }
-    var usePassphrase by remember { mutableStateOf(false) }
-    var errorMsg by remember { mutableStateOf<String?>(null) }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Pair with PC") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Button(
-                    onClick = onScanQr,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("Scan Terminal QR Code")
-                }
-
-                OutlinedTextField(
-                    value = uriText,
-                    onValueChange = {
-                        uriText = it
-                        errorMsg = null
-                    },
-                    label = { Text("Or paste buddyclip://pair?... URI") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
-                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
-
-                Text(
-                    text = "Manual Tailnet Config",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-
-                OutlinedTextField(
-                    value = host,
-                    onValueChange = { host = it; errorMsg = null },
-                    label = { Text("PC Tailscale IP or .ts.net") },
-                    placeholder = { Text("100.64.0.10") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = portText,
-                        onValueChange = { portText = it },
-                        label = { Text("Port") },
-                        singleLine = true,
-                        modifier = Modifier.weight(0.4f),
-                    )
-                    OutlinedTextField(
-                        value = hostName,
-                        onValueChange = { hostName = it },
-                        label = { Text("PC Name") },
-                        placeholder = { Text("linux-pc") },
-                        singleLine = true,
-                        modifier = Modifier.weight(0.6f),
-                    )
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text("Derive key from passphrase", style = MaterialTheme.typography.bodySmall)
-                    Switch(checked = usePassphrase, onCheckedChange = { usePassphrase = it })
-                }
-
-                OutlinedTextField(
-                    value = keyOrPass,
-                    onValueChange = { keyOrPass = it; errorMsg = null },
-                    label = { Text(if (usePassphrase) "Shared Passphrase (Argon2id)" else "Master Key (base64url)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
-                if (errorMsg != null) {
-                    Text(
-                        text = errorMsg!!,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
-                    )
-                }
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = {
-                    if (uriText.isNotBlank()) {
-                        onApplyUri(uriText)
-                        return@Button
-                    }
-                    if (!BuddyClipNative.nativeIsTailnetHost(host)) {
-                        errorMsg = "Host must be a Tailscale IP (100.64.0.0/10) or *.ts.net"
-                        return@Button
-                    }
-                    val port = portText.toIntOrNull()
-                    if (port == null || port !in 1..65535) {
-                        errorMsg = "Invalid port"
-                        return@Button
-                    }
-                    val resolvedKey = if (usePassphrase) {
-                        val derived = BuddyClipNative.nativeDerivePassphraseKey(keyOrPass)
-                        if (derived.startsWith("ERR:")) {
-                            errorMsg = derived.removePrefix("ERR:")
-                            return@Button
-                        }
-                        derived
-                    } else {
-                        if (BuddyClipNative.nativeKeyFingerprint(keyOrPass).isBlank()) {
-                            errorMsg = "Invalid 32-byte base64url master key"
-                            return@Button
-                        }
-                        keyOrPass
-                    }
-                    onSaveManual(host, port, hostName, resolvedKey)
-                },
-            ) {
-                Text("Save & Connect")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Cancel")
+private fun Field(value: String, onChange: (String) -> Unit, hint: String) {
+    val c = Look.colors
+    BasicTextField(
+        value, onChange, Modifier.fillMaxWidth().semantics { contentDescription = hint },
+        singleLine = true, textStyle = Type.Body.copy(color = c.foreground), cursorBrush = SolidColor(c.primary),
+        decorationBox = { inner ->
+            Box(Modifier.clip(Corner).border(1.dp, c.input, Corner).height(44.dp).padding(horizontal = 12.dp), contentAlignment = Alignment.CenterStart) {
+                if (value.isEmpty()) Words(hint, color = c.metaForeground)
+                inner()
             }
         },
     )
 }
 
 @Composable
-private fun SettingsDialog(
-    config: BuddyClipConfig,
-    fingerprint: String,
-    onUpdate: (BuddyClipConfig) -> Unit,
-    onUnpair: () -> Unit,
-    onDismiss: () -> Unit,
-) {
-    var deviceName by remember { mutableStateOf(config.deviceName) }
-    var autoSyncOnOpen by remember { mutableStateOf(config.autoSyncOnOpen) }
-    var autoWrite by remember { mutableStateOf(config.autoWriteClipboard) }
-    var showNotif by remember { mutableStateOf(config.showClipNotification) }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Settings") },
-        text = {
-            Column(
-                modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                OutlinedTextField(
-                    value = deviceName,
-                    onValueChange = { deviceName = it },
-                    label = { Text("This device name") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                SettingToggleRow(
-                    title = "Auto-send clipboard on open",
-                    subtitle = "Pushes new clipboard items immediately when you open BuddyClip",
-                    checked = autoSyncOnOpen,
-                    onCheckedChange = { autoSyncOnOpen = it },
-                )
-                SettingToggleRow(
-                    title = "Auto-copy clips from PC",
-                    subtitle = "Immediately writes incoming PC clips to Android clipboard",
-                    checked = autoWrite,
-                    onCheckedChange = { autoWrite = it },
-                )
-                SettingToggleRow(
-                    title = "Incoming clip notifications",
-                    subtitle = "Show subtle silent preview with 1-tap Copy button",
-                    checked = showNotif,
-                    onCheckedChange = { showNotif = it },
-                )
-                HorizontalDivider()
-                SeamlessShortcutsTipCard()
-                if (config.isPaired) {
-                    HorizontalDivider()
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                            text = "Paired PC: ${config.hostName.ifBlank { config.host }} (${config.host}:${config.port})",
-                            style = MaterialTheme.typography.bodySmall,
-                            fontFamily = FontFamily.Monospace,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        if (fingerprint.isNotBlank()) {
-                            Text(
-                                text = "Key fingerprint: $fingerprint",
-                                style = MaterialTheme.typography.bodySmall,
-                                fontFamily = FontFamily.Monospace,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
-                    OutlinedButton(
-                        onClick = onUnpair,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Icon(Icons.Rounded.LinkOff, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text("Unpair & Wipe Local Key")
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = {
-                    onUpdate(
-                        config.copy(
-                            deviceName = deviceName.trim().ifBlank { config.deviceName },
-                            autoSyncOnOpen = autoSyncOnOpen,
-                            autoWriteClipboard = autoWrite,
-                            showClipNotification = showNotif,
-                        ),
-                    )
-                    onDismiss()
-                },
-            ) {
-                Text("Done")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Cancel")
-            }
-        },
-    )
+private fun Bottom(close: () -> Unit, content: @Composable () -> Unit) = ModalBottomSheet(close, containerColor = Look.colors.popover, dragHandle = null) {
+    Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp).navigationBarsPadding()) { content() }
 }
 
 @Composable
-private fun SettingToggleRow(
-    title: String,
-    subtitle: String,
-    checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit,
-) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-            Text(title, style = MaterialTheme.typography.bodyMedium)
-            Text(
-                subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+private fun Toggle(title: String, on: Boolean, change: (Boolean) -> Unit) = Row(Modifier.fillMaxWidth().height(52.dp), verticalAlignment = Alignment.CenterVertically) {
+    Words(title, Modifier.weight(1f))
+    Switch(on, change, colors = SwitchDefaults.colors(checkedTrackColor = Look.colors.foreground, checkedThumbColor = Look.colors.background))
+}
+
+@Composable
+private fun SettingsSheet(config: BuddyClipConfig, showCode: () -> Unit, scan: () -> Unit, close: () -> Unit) {
+    val context = LocalContext.current
+    var name by remember { mutableStateOf(config.deviceName) }
+    var leaving by remember { mutableStateOf(false) }
+    var detects by remember { mutableStateOf(CopyPromptNotifier.isCopyDetectionEnabled(context)) }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { detects = CopyPromptNotifier.isCopyDetectionEnabled(context) }
+    DisposableEffect(Unit) {
+        onDispose {
+            if (name.isNotBlank() && name != config.deviceName && SyncRepository.config.value.isPaired) {
+                SyncRepository.save { it.copy(deviceName = name.trim()) }
+                BuddyClipSyncService.restart(context)
+            }
         }
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+    Words("Settings", Modifier.padding(bottom = 12.dp), Type.Heading)
+    Action("Add a device", showCode, Modifier.fillMaxWidth(), Kind.Primary)
+    Action("Join another group", scan, Modifier.fillMaxWidth())
+    Words("This phone's name", Modifier.padding(top = 12.dp, bottom = 6.dp), Type.SmallMedium, Look.colors.mutedForeground)
+    Field(name, { name = it }, "Name")
+    Spacer(Modifier.height(8.dp))
+    Toggle("Send my clipboard when I open the app", config.autoSyncOnOpen) { v -> SyncRepository.save { it.copy(autoSyncOnOpen = v) } }
+    Toggle("Copy what arrives to this phone", config.autoWriteClipboard) { v -> SyncRepository.save { it.copy(autoWriteClipboard = v) } }
+    Toggle("Notify me when something arrives", config.showClipNotification) { v -> SyncRepository.save { it.copy(showClipNotification = v) } }
+    Toggle("Offer to send after I copy", detects) { context.startActivity(Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        Action("Clear history", { SyncRepository.clearHistory(); close() }, kind = Kind.Ghost)
+        Action(if (leaving) "Tap again to leave" else "Leave this group", { if (leaving) { SyncRepository.leaveGroup(); close() } else leaving = true }, kind = Kind.Destructive)
+    }
+}
+
+@Composable
+private fun CodeSheet(config: BuddyClipConfig) {
+    val address by SyncRepository.address.collectAsState()
+    val answer = remember(address, config.keyBase64) { Blood.code(config.keyBase64, config.deviceName) }
+    Words("Add a device", Modifier.padding(bottom = 6.dp), Type.Heading)
+    if (!answer.ok) {
+        Words("Turn on Tailscale on this phone to show its code.", color = Look.colors.mutedForeground)
+        return
+    }
+    Words("Scan this with BuddyClip on the other device. Anyone who has the code and is on your Tailscale network can read your clipboard.", color = Look.colors.mutedForeground)
+    val code = remember(answer.text) { QRCodeWriter().encode(answer.text, BarcodeFormat.QR_CODE, 0, 0) }
+    // Always dark on white: many scanners can't read it the other way round.
+    Canvas(Modifier.padding(vertical = 16.dp).fillMaxWidth().widthIn(max = 320.dp).aspectRatio(1f).clip(Corner).background(Color.White).padding(8.dp).semantics { contentDescription = "Pairing code" }) {
+        val cell = size.width / code.width
+        for (y in 0 until code.height) for (x in 0 until code.width) {
+            if (code[x, y]) drawRect(Color.Black, androidx.compose.ui.geometry.Offset(x * cell, y * cell), androidx.compose.ui.geometry.Size(cell + 0.5f, cell + 0.5f))
+        }
     }
 }

@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">BuddyClip</string>
-    <string name="action_send_to_pc">Send to PC (BuddyClip)</string>
-    <string name="tile_label">Send to PC</string>
+    <string name="action_send_to_pc">BuddyClip</string>
+    <string name="tile_label">Send clipboard</string>
+    <string name="copy_detector_label">BuddyClip copy detector</string>
+    <string name="copy_detector_description">Shows the BuddyClip \"Send Clipboard\" notification for 10 seconds after you copy something. It only notices that a copy happened (a tapped Copy button or a \"Copied\" message); it never reads your clipboard or screen content.</string>
 </resources>

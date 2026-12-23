@@ -294,6 +294,23 @@ priv fn serve_local(mut r: Running, listener: i32) needs { Host } {
     }
 }
 
+/// Announces this computer over Bluetooth, so a phone can tell how close it is. Goes through
+/// `bluetoothctl`, which keeps announcing for as long as it runs. None without Bluetooth.
+priv fn announce(uuid: str) -> Option<std.sys.PipeChild> needs { std.sys.Process } {
+    let c = std.sys.command("bluetoothctl")
+    c.stdout = .Null
+    c.stderr = .Null
+    try {
+        let child = std.sys.spawn_stdin(c)?
+        let told = try child.write_all(std.bytes.of_str("menu advertise\nuuids $uuid\nname off\nappearance off\ndiscoverable off\nback\nadvertise peripheral\n"))
+        if told.is_err() {
+            child.abort()
+            return .None
+        }
+        .Some(move child)
+    } catch { std.sys.IoError { .. } => .None }
+}
+
 /// Starts `wl-paste --watch`, which runs `buddyclip changed` on every copy.
 priv fn watch_clipboard(program: str) -> Option<std.sys.IoChild> needs { std.sys.Process, std.sys.Env } {
     if (std.sys.Env.var("WAYLAND_DISPLAY") ?? "").is_empty() { return .None }
@@ -338,8 +355,20 @@ pub fn run(move settings: buddyclip.settings.Settings, folder: str, socket: str,
     if std.sys.Signals.poll_fd(stop) is .Some(fd) { let _ = try r.node.watch(fd.raw_fd(), STOP) }
     let watcher = watch_clipboard(program)
 
+    let beacon: Option<std.sys.PipeChild> = .None
+    let beacon_until: u64 = 0
+
     let running = true
     while running {
+        let now = buddyclip.channel.now_ms()
+        if now >= beacon_until {
+            beacon_until = buddyclip.proximity.next_change_ms(now)
+            let fresh: Option<std.sys.PipeChild> = if r.settings.bluetooth {
+                announce(buddyclip.proximity.beacon(r.settings.key, r.settings.device_id, now))
+            } else { .None }
+            let old = std.mem.replace(mut beacon, move fresh)
+            match move old { .Some(b) => b.abort(), .None => {} }
+        }
         let busy = r.scene.active() || r.demo >= 0.0
         if (try r.node.step(if busy { 2 } else { 2_000 })).is_err() { running = false }
         for t in r.node.take_ready() {
@@ -370,6 +399,7 @@ pub fn run(move settings: buddyclip.settings.Settings, folder: str, socket: str,
     }
 
     close_overlay(mut r)
+    match move beacon { .Some(b) => b.abort(), .None => {} }
     match move watcher {
         .Some(c) => c.abort()
         .None => {}

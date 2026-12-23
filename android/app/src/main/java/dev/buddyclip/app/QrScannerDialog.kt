@@ -8,20 +8,13 @@ import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
@@ -65,34 +58,19 @@ fun QrScannerDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
-        Surface(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(20.dp),
-            shape = RoundedCornerShape(24.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        ) {
-            Column(
-                modifier = Modifier.padding(20.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                Text(
-                    text = "Scan PC Pairing QR",
-                    style = MaterialTheme.typography.titleLarge,
+        Box(Modifier.fillMaxWidth().padding(16.dp).widthIn(max = 480.dp).clip(Corner).background(Look.colors.popover)) {
+            Column(Modifier.padding(16.dp)) {
+                Words("Scan a code", style = Type.Heading)
+                Words(
+                    "On another phone, open Settings and tap Add a device. On a computer, run buddyclip pair.",
+                    Modifier.padding(top = 4.dp, bottom = 12.dp),
+                    color = Look.colors.mutedForeground,
                 )
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    text = "Run `buddyclip pair` on your PC and point your camera at the terminal QR code.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Spacer(Modifier.height(16.dp))
-
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .aspectRatio(1f)
-                        .clip(RoundedCornerShape(18.dp))
+                        .clip(Corner)
                         .background(Color.Black),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -146,23 +124,8 @@ fun QrScannerDialog(
                             previewView
                         },
                     )
-
-                    // Framing reticle
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize(0.68f)
-                            .border(
-                                width = 2.dp,
-                                color = MaterialTheme.colorScheme.primary,
-                                shape = RoundedCornerShape(16.dp),
-                            ),
-                    )
                 }
-
-                Spacer(Modifier.height(12.dp))
-                TextButton(onClick = onDismiss) {
-                    Text("Cancel")
-                }
+                Action("Cancel", onDismiss, Modifier.fillMaxWidth().padding(top = 8.dp))
             }
         }
     }

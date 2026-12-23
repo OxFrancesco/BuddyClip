@@ -1,0 +1,58 @@
+/// The code one device shows and another scans.
+///
+/// `buddyclip://pair?v=1&k=KEY&h=ADDRESS&p=PORT&n=NAME`, unchanged since 0.1.
+namespace buddyclip.pairing
+
+pub struct Pairing {
+    pub key: buddyclip.crypto.Key
+    pub address: str
+    pub name: str
+}
+
+priv fn percent(s: str) -> str {
+    let out: str = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~'
+        if plain {
+            out.push(std.text.from_utf8_slice([c]) ?? "")
+        } else {
+            out.push(std.text.from_utf8_slice(['%', std.enc.hex_digit_upper(c.to_u64() >> 4), std.enc.hex_digit_upper(c.to_u64() & 15)]) ?? "")
+        }
+    }
+    out
+}
+
+pub fn write(key: buddyclip.crypto.Key, address: str, name: str) -> str {
+    let addr = std.sys.SocketAddr.parse(address) ?? std.sys.SocketAddr.unspecified(0)
+    "buddyclip://pair?v=1&k=${key.text()}&h=${addr.ip().text()}&p=${addr.port()}&n=${percent(name)}"
+}
+
+/// None unless it is a whole code with a good key and a Tailscale address.
+pub fn read(text: str) -> Option<Pairing> {
+    let t = text.trim()
+    if !t.starts_with("buddyclip://pair?") { return .None }
+    let rest: str = t[17..].clone()
+    let parts = rest.split("&")
+    let key_text: str = ""
+    let host: str = ""
+    let port: str = "9455"
+    let name: str = ""
+    for part in parts {
+        if part.len() < 3 { continue }
+        let value: str = ""
+        std.enc.push_percent_decode_form_lossy(mut value, part[2..])
+        if part.starts_with("v=") && value != "1" { return .None }
+        if part.starts_with("k=") { key_text = value.clone() }
+        if part.starts_with("h=") { host = value.clone() }
+        if part.starts_with("p=") { port = value.clone() }
+        if part.starts_with("n=") { name = value.clone() }
+    }
+    let k = try buddyclip.crypto.Key.parse(key_text)
+    let .Ok(key) = k else { return .None }
+    let addr = std.sys.SocketAddr.parse("$host:$port") ?? std.sys.SocketAddr.unspecified(0)
+    let good = match addr.ip() { .V4(ip) => buddyclip.node.is_tailnet(ip) && addr.port() != 0, .V6(_) => false }
+    if !good { return .None }
+    if name.is_empty() { name = host.clone() }
+    .Some(Pairing { key, address: "$host:$port", name: move name })
+}

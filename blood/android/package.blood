@@ -1,0 +1,11 @@
+/// BuddyClip for Android: everything but the screens, as one library the app loads.
+Package {
+    name: "buddyclip.android"
+    version: "0.2.0"
+    deps: [Dep { name: "buddyclip.core", caps: [.Net, .Random, .Clock, .Scheduler], allow_ffi: true }]
+    caps: [.Net, .Random, .Clock, .Scheduler]
+    ffi: Ffi {
+        symbols: ["bc_*", "JNI_OnLoad"]
+        common: Link { c_sources: ["native/jni.c"], libs: ["log"] }
+    }
+}

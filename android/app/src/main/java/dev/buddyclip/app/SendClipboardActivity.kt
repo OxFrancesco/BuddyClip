@@ -24,14 +24,8 @@ class SendClipboardActivity : Activity() {
         if (!hasFocus || handled) return
         handled = true
 
-        val outcome = SyncRepository.readSystemClipboardAndSend(this, skipIfUnchanged = false)
-        val toastText = when (outcome) {
-            is SendClipOutcome.Sent -> "Sent to ${outcome.targetName}"
-            SendClipOutcome.Unchanged -> "Already synced"
-            SendClipOutcome.Empty -> "Clipboard is empty"
-            SendClipOutcome.SensitiveSkipped -> "Skipped sensitive clipboard item"
-            is SendClipOutcome.Failed -> outcome.reason
-        }
+        val toastText = SyncRepository.sendClipboard(this, onlyIfNew = false).message()
+        CopyPromptNotifier.cancelNow(applicationContext)
         Toast.makeText(applicationContext, toastText, Toast.LENGTH_SHORT).show()
         finish()
     }

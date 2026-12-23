@@ -27,9 +27,11 @@ data class BuddyClipConfig(
     val autoWriteClipboard: Boolean = true,
     val showClipNotification: Boolean = true,
     val historyClearedAtMs: Long = 0L,
+    /** Every device met so far, so they reconnect without the one we paired with. */
+    val known: List<KnownDevice> = emptyList(),
 ) {
     val isPaired: Boolean
-        get() = host.isNotBlank() && keyBase64.isNotBlank() && port in 1..65535
+        get() = keyBase64.isNotBlank()
 }
 
 private fun defaultAndroidDeviceName(): String {

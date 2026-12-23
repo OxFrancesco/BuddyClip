@@ -1,0 +1,275 @@
+/// The phone's side of the mesh, and the few pure functions its screens need.
+///
+/// `bc_run` is the whole engine: Kotlin gives it a thread and it returns when told to stop. It
+/// asks for work with `bc_host_*` and reports back the same way, so nothing here is shared
+/// between threads. A packet is a 4-byte length, that much JSON, then raw bytes.
+namespace buddyclip.android
+
+/// Kotlin's side, through `native/jni.c`.
+extern service Host {
+    /// Size of the next command, or 0 when none is waiting.
+    fn next_size() -> u64 = "bc_host_next_size"
+    fn take(mut into: [u8]) -> i32 = "bc_host_take"
+    fn emit(packet: [u8]) = "bc_host_emit"
+    fn on_load(vm: u64) -> i32 = "bc_on_load"
+}
+
+bundle System = { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.os.Libc }
+const WAKE: u64 = buddyclip.node.HOST_TOKEN
+
+@derive(std.Json)
+struct Start {
+    key: str
+    device_id: str
+    device_name: str
+    /// Address from the pairing code. Empty on the phone that made the key.
+    seed: str = ""
+    known: Vec<buddyclip.protocol.Known> = []
+    cleared_ms: u64 = 0
+}
+
+@derive(std.Json)
+struct Command {
+    cmd: str
+    /// Clip id, chosen by the app.
+    id: str = ""
+    mime: str = ""
+    @std.Json(omit_empty) file_name: Option<str> = .None
+    to: str = ""
+    beam_id: str = ""
+    @std.Json(omit_empty) signal: Option<buddyclip.protocol.Beam> = .None
+    uuid: str = ""
+    rssi: i32 = 0
+    at_ms: u64 = 0
+}
+
+@derive(std.Json)
+struct Device { id: str, name: str, platform: str, can_beam: bool }
+
+@derive(std.Json)
+struct Report {
+    event: str
+    @std.Json(omit_empty) devices: Vec<Device> = []
+    @std.Json(omit_empty) known: Vec<buddyclip.protocol.Known> = []
+    @std.Json(omit_empty) meta: Option<buddyclip.protocol.Meta> = .None
+    fresh: bool = false
+    @std.Json(omit_empty) from: str = ""
+    @std.Json(omit_empty) signal: Option<buddyclip.protocol.Beam> = .None
+    @std.Json(omit_empty) text: str = ""
+    level: f64 = 0.0
+    near: bool = false
+    ok: bool = true
+    at_ms: u64 = 0
+}
+
+fn emit(r: Report, payload: [u8]) needs { Host } {
+    let json = std.json.encode(r)
+    let b = std.bytes.Bytes.with_capacity(json.len() + payload.len + 4)
+    b.push_u32_le(json.len().to_u32())
+    b.push_str(json)
+    b.push_bytes(payload)
+    Host.emit(b)
+}
+
+fn devices(n: buddyclip.node.Node) needs { Host } {
+    let out: Vec<Device> = []
+    for p in n.peers() { out.push(Device { id: p.device_id.clone(), name: p.device_name.clone(), platform: p.platform.clone(), can_beam: p.can_beam }) }
+    emit(Report { event: "devices", devices: move out, text: n.listening_on() }, [])
+}
+
+struct Engine {
+    node: buddyclip.node.Node
+    key: buddyclip.crypto.Key
+    device_id: str
+    device_name: str
+    tracker: buddyclip.proximity.Tracker
+    running: bool = true
+}
+
+fn obey(mut e: Engine, c: Command, payload: [u8]) needs { Host, buddyclip.node.Host } {
+    let now = buddyclip.channel.now_ms()
+    if c.cmd == "stop" { e.running = false }
+    if c.cmd == "reconnect" { e.node.reconnect() }
+    if c.cmd == "clear" { e.node.clear(c.at_ms) }
+    if c.cmd == "signal" && c.signal is .Some(s) { let _ = e.node.beam(c.to, s) }
+    if c.cmd == "heard" {
+        for p in e.node.known() {
+            for u in buddyclip.proximity.accepted(e.key, p.device_id, now) {
+                if u != c.uuid { continue }
+                if e.tracker.hear(p.device_id, c.rssi, now) is .Some(k) {
+                    emit(Report { event: "near", from: p.device_id.clone(), level: k.level.to_f64(), near: k.near }, [])
+                }
+            }
+        }
+    }
+    if c.cmd == "beacons" {
+        let all: str = buddyclip.proximity.beacon(e.key, e.device_id, now)
+        for p in e.node.known() {
+            for u in buddyclip.proximity.accepted(e.key, p.device_id, now) { all.push(" $u") }
+        }
+        emit(Report { event: "beacons", text: move all, at_ms: buddyclip.proximity.next_change_ms(now) }, [])
+    }
+    if c.cmd == "share" || c.cmd == "beam" {
+        let bytes = std.bytes.Bytes.with_capacity(payload.len)
+        bytes.push_bytes(payload)
+        let made = try buddyclip.protocol.Clip.new(c.id, now, e.device_id, e.device_name, c.mime, std.bytes.Bytes.into_vec(move bytes))
+        match move made {
+            .Ok(clip) => {
+                if c.file_name is .Some(f) { clip.meta.file_name = .Some(buddyclip.protocol.safe_file_name(f)) }
+                let ok = if c.cmd == "share" { let _ = e.node.share(clip); true } else { e.node.beam_drop(c.to, c.beam_id, move clip) }
+                emit(Report { event: "sent", text: c.id.clone(), from: c.beam_id.clone(), ok }, [])
+            }
+            .Err(_) => emit(Report { event: "sent", text: c.id.clone(), from: c.beam_id.clone(), ok: false }, [])
+        }
+    }
+}
+
+fn commands(mut e: Engine) needs { Host, buddyclip.node.Host } {
+    loop {
+        let size = Host.next_size()
+        if size < 4 { return }
+        let zero = std.bytes.Bytes.with_capacity(size)
+        for _ in 0..size { zero.push_byte(0) }
+        let buf = std.bytes.Bytes.into_vec(move zero)
+        if Host.take(mut buf) != 0 { return }
+        let v = buf.view_of()
+        let json = v[0].to_u64() | (v[1].to_u64() << 8) | (v[2].to_u64() << 16) | (v[3].to_u64() << 24)
+        if json + 4 > size { continue }
+        let c = try std.json.decode_bytes<Command>(v[4..4 + json])
+        if c is .Ok(cmd) { obey(mut e, cmd, v[4 + json..size]) }
+    }
+}
+
+fn report(mut e: Engine) needs { Host, buddyclip.node.Host } {
+    let events = e.node.take_events()
+    for ev in events {
+        match ev {
+            .Listening(at) => emit(Report { event: "listening", text: at.clone() }, [])
+            .PeersChanged => devices(e.node)
+            .KnownChanged => emit(Report { event: "known", known: e.node.known() }, [])
+            .ClipArrived { clip, fresh } => {
+                emit(Report { event: "clip", meta: .Some(clip.meta.clone()), fresh }, clip.payload)
+            }
+            .HistoryCleared(at) => emit(Report { event: "cleared", at_ms: at }, [])
+            .BeamSignal { from, signal } => emit(Report { event: "beam", from: from.clone(), signal: .Some(signal.clone()) }, [])
+            .Unreachable(at) => emit(Report { event: "unreachable", text: at.clone() }, [])
+        }
+    }
+}
+
+fn run(s: Start, wake_fd: i32) -> i32 needs { Host, buddyclip.node.Host } {
+    let key = try { buddyclip.crypto.Key.parse(s.key)? } catch { buddyclip.crypto.Error.BadKeyText => { return 1 }, _ => { return 1 } }
+    let seeds: Vec<str> = if s.seed.is_empty() { [] } else { [s.seed.clone()] }
+    let opened = try buddyclip.node.Node.open(buddyclip.node.Config {
+        key,
+        device_id: s.device_id.clone(),
+        device_name: s.device_name.clone(),
+        platform: "android",
+        seeds: move seeds,
+        known: s.known.clone(),
+        cleared_ms: s.cleared_ms,
+    })
+    match move opened {
+        .Err(_) => 2
+        .Ok(node) => {
+            let e = Engine { node: move node, key, device_id: s.device_id.clone(), device_name: s.device_name.clone(), tracker: buddyclip.proximity.Tracker.new() }
+            let _ = try e.node.watch(wake_fd, WAKE)
+            while e.running {
+                if (try e.node.step(10_000)).is_err() { e.running = false }
+                let _ = e.node.take_ready()
+                commands(mut e)
+                report(mut e)
+            }
+            e.node.close()
+            0
+        }
+    }
+}
+
+/// Android calls this when it loads the library. It hands Kotlin its functions.
+@export("JNI_OnLoad")
+pub fn on_load(vm: u64, _reserved: u64) -> i32 { provide { Host } { Host.on_load(vm) } }
+
+/// Runs until told to stop. 0 after a clean stop.
+@export("bc_run")
+pub fn bc_run(start: [u8], wake_fd: i32) -> i32 {
+    let s = try std.json.decode_bytes<Start>(start)
+    let .Ok(cfg) = s else { return 1 }
+    provide { Host, System } { run(cfg, wake_fd) }
+}
+
+@derive(std.Json)
+struct Question { ask: str, text: str = "", key: str = "", name: str = "" }
+@derive(std.Json)
+struct Answer { ok: bool = true, text: str = "", key: str = "", host: str = "", name: str = "", fingerprint: str = "" }
+
+fn read_code(text: str) -> Answer {
+    let got = buddyclip.pairing.read(text)
+    let .Some(p) = got else { return Answer { ok: false } }
+    Answer { key: p.key.text(), host: p.address.clone(), name: p.name.clone(), fingerprint: p.key.fingerprint() }
+}
+
+fn reply(q: Question) -> Answer needs { std.sys.Random, std.sys.Net } {
+    if q.ask == "read_code" { return read_code(q.text) }
+    if q.ask == "new_key" {
+        let made = try buddyclip.crypto.Key.generate()
+        let .Ok(k) = made else { return Answer { ok: false } }
+        return Answer { key: k.text(), fingerprint: k.fingerprint() }
+    }
+    if q.ask == "code" {
+        let .Some(ip) = buddyclip.node.tailnet_address() else { return Answer { ok: false } }
+        let k = try buddyclip.crypto.Key.parse(q.key)
+        let .Ok(key) = k else { return Answer { ok: false } }
+        return Answer { text: buddyclip.pairing.write(key, "${ip.text()}:9455", q.name) }
+    }
+    if q.ask == "fingerprint" {
+        let k = try buddyclip.crypto.Key.parse(q.key)
+        let .Ok(key) = k else { return Answer { ok: false } }
+        return Answer { fingerprint: key.fingerprint() }
+    }
+    Answer { ok: false }
+}
+
+/// Answers a small question in JSON. Returns the length, or 0 if `out` is too small.
+@export("bc_ask")
+pub fn bc_ask(question: [u8], mut out: [u8]) -> u64 {
+    let q = try std.json.decode_bytes<Question>(question)
+    let a = if q is .Ok(asked) {
+        provide { std.sys.Random.Live, std.sys.Net.Live, std.os.Libc } { reply(asked) }
+    } else { Answer { ok: false } }
+    let json = std.json.encode(a)
+    if json.len() > out.len { return 0 }
+    for i in 0..json.len() { out[i] = json.byte(i) }
+    json.len()
+}
+
+// -- The beam, called from the screen's own thread ----------------------------------------------
+
+@export("bc_scene_new")
+pub fn bc_scene_new(mut s: buddyclip.beam.Scene, receiving: i32, still: i32) {
+    s = buddyclip.beam.Scene.new(if receiving == 1 { .Receiver } else { .Sender })
+    s.still = if still == 1 { 1 } else { 0 }
+}
+
+@export("bc_scene_hover")
+pub fn bc_scene_hover(mut s: buddyclip.beam.Scene, id: u64, edge: u32, along: f32, progress: f32, now: f64) { s.hover(id, edge & 3, along, progress, now) }
+@export("bc_scene_cancel")
+pub fn bc_scene_cancel(mut s: buddyclip.beam.Scene, id: u64) { s.cancel(id) }
+@export("bc_scene_release")
+pub fn bc_scene_release(mut s: buddyclip.beam.Scene, id: u64, now: f64) { s.release(id, now) }
+@export("bc_scene_land")
+pub fn bc_scene_land(mut s: buddyclip.beam.Scene, id: u64, ok: i32, now: f64) { s.land(id, ok == 1, now) }
+@export("bc_beam_key")
+pub fn bc_beam_key(id: [u8]) -> u64 { buddyclip.beam.beam_key(std.text.from_utf8_lossy(id)) }
+
+/// Draws one moment. `out` gets 13 numbers, then the x, y centres of the lit cells. Returns 1
+/// while there is something to draw.
+@export("bc_scene_frame")
+pub fn bc_scene_frame(mut s: buddyclip.beam.Scene, now: f64, w: f32, h: f32, cell: f32, mut out: [f32]) -> i32 {
+    if out.len < 16 || h < 1.0 { return 0 }
+    let .Some(f) = s.frame(now, w / h) else { return 0 }
+    let n = buddyclip.beam.glow_points(f, w, h, cell, mut out, 16)
+    let head: [f32; 13] = [n[0].to_f32(), n[1].to_f32(), n[2].to_f32(), f.item_x, f.item_y, f.item_scale, f.item_cover, f.trail_x, f.trail_y, f.pill, f.check, if f.failed { 1.0 } else { 0.0 }, f.intensity]
+    for i in 0..13u64 { out[i] = head[i] }
+    1
+}

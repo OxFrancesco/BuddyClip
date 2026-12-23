@@ -135,17 +135,9 @@ pub enum Side {
     Receiver
 }
 
-@derive(Copy)
-priv enum Phase {
-    Idle
-    Hover { heard: f64 }
-    Cancelled
-    Dropped { at: f64, landed: f64, ok: bool }
-}
-
 /// Critically damped, so it never overshoots. A new target keeps the current speed.
-@derive(Copy)
-priv struct Spring { x: f32 = 0.0, v: f32 = 0.0, to: f32 = 0.0 }
+@derive(Copy) @repr(C)
+pub struct Spring { pub x: f32 = 0.0, pub v: f32 = 0.0, pub to: f32 = 0.0 }
 
 priv fn Spring.step(mut s: Spring, response: f32, dt: f32) {
     let w = 6.2831855 / response
@@ -156,72 +148,103 @@ priv fn Spring.step(mut s: Spring, response: f32, dt: f32) {
     s.v = (s.v - w * b * dt) * decay
 }
 
+const IDLE: u32 = 0
+const HOVER: u32 = 1
+const CANCELLED: u32 = 2
+const DROPPED: u32 = 3
+
 /// Plays one beam. Give it signals, ask it for frames.
+///
+/// Plain numbers only, so a phone app can keep one in its own memory and pass it in.
+@derive(Copy) @repr(C)
 pub struct Scene {
-    priv side: Side
-    priv phase: Phase = .Idle
-    priv id: str = ""
-    priv edge: buddyclip.protocol.Edge = .Right
-    priv along: Spring = Spring {}
-    priv push: Spring = Spring {}
-    priv last: f64 = -1.0
-    /// Keeps the glow and the fades, drops the flight.
-    pub reduced_motion: bool = false
+    id: u64 = 0
+    last: f64 = -1.0
+    /// When the last hover arrived, or when the item was let go.
+    since: f64 = 0.0
+    landed: f64 = -1.0
+    along: Spring = Spring {}
+    push: Spring = Spring {}
+    phase: u32 = 0
+    edge: u32 = 1
+    receiving: u32 = 1
+    failed: u32 = 0
+    /// 1 keeps the glow and the fades and drops the flight.
+    pub still: u32 = 0
+    pad: u32 = 0
 }
 
-pub fn Scene.new(side: Side) -> Scene { Scene { side } }
+pub fn Scene.new(side: Side) -> Scene { Scene { receiving: if side == .Receiver { 1 } else { 0 } } }
 
-pub fn Scene.active(s: Scene) -> bool { !(s.phase is .Idle) }
+pub fn Scene.active(s: Scene) -> bool { s.phase != IDLE }
 
-priv fn opposite(e: buddyclip.protocol.Edge) -> buddyclip.protocol.Edge {
-    match e { .Left => .Right, .Right => .Left, .Top => .Bottom, .Bottom => .Top }
+/// Beams are told apart by a hash of their id.
+pub fn beam_key(id: str) -> u64 {
+    let h: u64 = 14695981039346656037
+    for i in 0..id.len() { h = (h ^ id.byte(i).to_u64()).wrapping_mul(1099511628211) }
+    h
+}
+
+pub fn edge_code(e: buddyclip.protocol.Edge) -> u32 { match e { .Left => 0, .Right => 1, .Top => 2, .Bottom => 3 } }
+
+/// `edge` is the edge of the receiving screen. The sender's glow is on the opposite one.
+pub fn Scene.hover(mut s: Scene, id: u64, edge: u32, along: f32, progress: f32, now: f64) {
+    if s.phase == DROPPED && id == s.id { return } // already let go
+    if id != s.id || s.phase != HOVER {
+        if s.phase != CANCELLED { s.push = Spring {} }
+        s.along = Spring { x: along, to: along }
+        s.id = id
+    }
+    s.edge = if s.receiving == 1 { edge } else { edge ^ 1 }
+    s.along.to = clamp01(along)
+    s.push.to = clamp01(progress)
+    s.phase = HOVER
+    s.since = now
+}
+
+pub fn Scene.cancel(mut s: Scene, id: u64) {
+    if id == s.id && s.phase == HOVER {
+        s.push.to = 0.0
+        s.phase = CANCELLED
+    }
+}
+
+pub fn Scene.release(mut s: Scene, id: u64, now: f64) {
+    if id != s.id || s.phase == IDLE {
+        // Nothing hovered first, for example `buddyclip beam` in a terminal.
+        s.id = id
+        s.along = Spring { x: 0.55, to: 0.55 }
+        s.push = Spring {}
+        s.edge = if s.receiving == 1 { 1 } else { 0 }
+    }
+    s.push.to = 1.0
+    s.phase = DROPPED
+    s.since = now
+    s.landed = -1.0
+    s.failed = 0
+}
+
+pub fn Scene.land(mut s: Scene, id: u64, ok: bool, now: f64) {
+    if id == s.id && s.phase == DROPPED && s.landed < 0.0 {
+        s.landed = now
+        s.failed = if ok { 0 } else { 1 }
+    }
 }
 
 /// Takes a signal at `now`, in seconds on any clock that only moves forward.
 pub fn Scene.apply(mut s: Scene, signal: buddyclip.protocol.Beam, now: f64) {
     match signal {
-        .Hover { beam_id, edge, along, progress, .. } => {
-            if s.phase is .Dropped { .. } && beam_id == s.id { return } // already let go
-            if beam_id != s.id || !(s.phase is .Hover { .. }) {
-                if !(s.phase is .Cancelled) { s.push = Spring {} }
-                s.along = Spring { x: along.to_f32(), to: along.to_f32() }
-                s.id = beam_id.clone()
-            }
-            s.edge = if s.side == .Receiver { edge } else { opposite(edge) }
-            s.along.to = along.to_f32()
-            s.push.to = progress.to_f32()
-            s.phase = .Hover { heard: now }
-        }
-        .Cancel { beam_id } => {
-            if beam_id == s.id && s.phase is .Hover { .. } {
-                s.push.to = 0.0
-                s.phase = .Cancelled
-            }
-        }
-        .Drop { beam_id } => {
-            if beam_id != s.id {
-                // Nothing hovered first, for example `buddyclip beam` in a terminal.
-                s.id = beam_id.clone()
-                s.along = Spring { x: 0.55, to: 0.55 }
-                s.push = Spring {}
-                s.edge = if s.side == .Receiver { .Right } else { .Left }
-            }
-            s.push.to = 1.0
-            s.phase = .Dropped { at: now, landed: -1.0, ok: true }
-        }
-        .Landed { beam_id, ok, .. } => {
-            if beam_id != s.id { return }
-            if s.phase is .Dropped { at, landed, .. } && landed < 0.0 {
-                s.phase = .Dropped { at, landed: now, ok }
-            }
-        }
+        .Hover { beam_id, edge, along, progress, .. } => s.hover(beam_key(beam_id), edge_code(edge), along.to_f32(), progress.to_f32(), now)
+        .Cancel { beam_id } => s.cancel(beam_key(beam_id))
+        .Drop { beam_id } => s.release(beam_key(beam_id), now)
+        .Landed { beam_id, ok, .. } => s.land(beam_key(beam_id), ok, now)
         .Near { .. } => {}
     }
 }
 
 /// Moves on to `now` and says what to draw, or none once it is over. `aspect` is width / height.
 pub fn Scene.frame(mut s: Scene, now: f64, aspect: f32) -> Option<Frame> {
-    if s.phase is .Idle { return .None }
+    if s.phase == IDLE { return .None }
     let dt: f32 = if s.last < 0.0 { 0.008 } else { std.num.clamp((now - s.last).to_f32(), 0.0, 0.05) }
     s.last = now
     s.push.step(0.28, dt)
@@ -229,10 +252,10 @@ pub fn Scene.frame(mut s: Scene, now: f64, aspect: f32) -> Option<Frame> {
     let push = clamp01(s.push.x)
     let at = clamp01(s.along.x)
     let (ax, ay, nx, ny): (f32, f32, f32, f32) = match s.edge {
-        .Left => (0.0, at, 1.0, 0.0)
-        .Right => (1.0, at, -1.0, 0.0)
-        .Top => (at, 0.0, 0.0, 1.0)
-        .Bottom => (at, 1.0, 0.0, -1.0)
+        0 => (0.0, at, 1.0, 0.0)
+        1 => (1.0, at, -1.0, 0.0)
+        2 => (at, 0.0, 0.0, 1.0)
+        _ => (at, 1.0, 0.0, -1.0)
     }
     // The item only peeks in once it is really being pushed across.
     let peek = smooth(0.55, 1.0, push)
@@ -246,32 +269,26 @@ pub fn Scene.frame(mut s: Scene, now: f64, aspect: f32) -> Option<Frame> {
         item_y: ay + ny * inset,
         item_cover: peek,
     }
-    let phase = s.phase
-    match phase {
-        .Idle => {}
-        .Hover { heard } => {
-            if now - heard > HOVER_WAIT.to_f64() {
-                s.push.to = 0.0
-                s.phase = .Cancelled
-            }
+    if s.phase == HOVER {
+        if now - s.since > HOVER_WAIT.to_f64() {
+            s.push.to = 0.0
+            s.phase = CANCELLED
         }
-        .Cancelled => {
-            if push < 0.004 { s.phase = .Idle }
-        }
-        .Dropped { at: dropped, landed, ok } => {
-            let t = (now - dropped).to_f32()
-            let since = if landed < 0.0 { -1.0 } else { (now - landed).to_f32() }
-            fly(mut f, s, t, since, ok, aspect, nx, ny)
-            let arrived = if landed < 0.0 { PAYLOAD_WAIT } else { std.num.max((landed - dropped).to_f32(), FLY_START + FLY) + PILL_HOLD }
-            let end = if s.side == .Sender { RING + 0.1 } else { arrived }
-            if t > end { s.phase = .Idle }
-        }
+    } else if s.phase == CANCELLED {
+        if push < 0.004 { s.phase = IDLE }
+    } else {
+        let t = (now - s.since).to_f32()
+        let landed = s.landed >= 0.0
+        let since = if landed { (now - s.landed).to_f32() } else { -1.0 }
+        fly(mut f, s, t, since, aspect, nx, ny)
+        let arrived = if landed { std.num.max((s.landed - s.since).to_f32(), FLY_START + FLY) + PILL_HOLD } else { PAYLOAD_WAIT }
+        if t > (if s.receiving == 0 { RING + 0.1 } else { arrived }) { s.phase = IDLE }
     }
-    if s.phase is .Idle {
+    if s.phase == IDLE {
         s.last = -1.0
         return .None
     }
-    if s.side == .Sender { f.item_cover = 0.0 }
+    if s.receiving == 0 { f.item_cover = 0.0 }
     .Some(f)
 }
 
@@ -282,14 +299,14 @@ priv fn ease(x: f32) -> f32 {
     1.0 - u * u * u / 2.0
 }
 
-priv fn fly(mut f: Frame, s: Scene, t: f32, since_landed: f32, ok: bool, aspect: f32, nx: f32, ny: f32) {
+priv fn fly(mut f: Frame, s: Scene, t: f32, since_landed: f32, aspect: f32, nx: f32, ny: f32) {
     let ring = clamp01(t / RING)
     let left = 1.0 - ring
-    f.flash = if s.reduced_motion { 0.0 } else { smooth(0.0, FLASH_IN, t) * (1.0 - smooth(FLASH_IN, FLASH_OUT, t)) }
-    if !s.reduced_motion { f.radius = f.radius * (1.0 + 0.95 * (1.0 - left * left * left)) }
+    f.flash = if (s.still == 1) { 0.0 } else { smooth(0.0, FLASH_IN, t) * (1.0 - smooth(FLASH_IN, FLASH_OUT, t)) }
+    if s.still == 0 { f.radius = f.radius * (1.0 + 0.95 * (1.0 - left * left * left)) }
     f.hollow = smooth(FLASH_IN, FLASH_OUT + 0.05, t)
     f.intensity = std.num.max(smooth(0.0, FLASH_IN, t), f.intensity) * (1.0 - smooth(0.12, RING, t))
-    if s.side == .Sender { return }
+    if s.receiving == 0 { return }
 
     // Straight in from the edge, then a curve up into the pill.
     let x0 = f.item_x
@@ -297,7 +314,7 @@ priv fn fly(mut f: Frame, s: Scene, t: f32, since_landed: f32, ok: bool, aspect:
     let x1 = x0 + nx * 0.30
     let y1 = y0 + ny * 0.30 * std.num.min(aspect, 1.6)
     let raw = clamp01((t - FLY_START) / FLY)
-    if s.reduced_motion {
+    if (s.still == 1) {
         f.item_cover = f.item_cover * (1.0 - smooth(0.0, 0.25, t))
     } else {
         let a = ease(raw)
@@ -313,10 +330,47 @@ priv fn fly(mut f: Frame, s: Scene, t: f32, since_landed: f32, ok: bool, aspect:
     }
     f.pill = smooth(0.18, 0.40, t)
     if since_landed >= 0.0 {
-        let touchdown = FLY_START + FLY * (if s.reduced_motion { 0.3 } else { 0.95 })
+        let touchdown = FLY_START + FLY * (if (s.still == 1) { 0.3 } else { 0.95 })
         let since = std.num.min(since_landed, t - touchdown)
         f.check = smooth(0.0, 0.28, since)
-        f.failed = !ok
+        f.failed = s.failed == 1
         f.pill = f.pill * (1.0 - smooth(PILL_HOLD - 0.35, PILL_HOLD - 0.05, since))
     }
 }
+
+/// Fills `out`, from `start` on, with the centres of the lit cells, as x, y pairs in pixels: first every core
+/// cell, then coral, then rim. Returns how many of each there are. For screens that draw points.
+pub fn glow_points(f: Frame, w: f32, h: f32, cell: f32, mut out: [f32], start: u64) -> [u32; 3] {
+    let counts: [u32; 3] = [0, 0, 0]
+    if f.intensity <= 0.0 || cell < 1.0 { return counts }
+    let r = f.radius * std.num.max(w, h)
+    let gx = f.glow_x * w
+    let gy = f.glow_y * h
+    let x0 = cell_index((gx - r) / cell)
+    let y0 = cell_index((gy - r) / cell)
+    let x1 = cell_index(std.num.min(gx + r, w) / cell) + 1
+    let y1 = cell_index(std.num.min(gy + r, h) / cell) + 1
+    let at = start
+    let inks: [Ink; 3] = [.Core, .Coral, .Rim]
+    for k in 0..3u64 {
+        let begin = at
+        for cy in y0..y1 {
+            let py = (cy.to_f32() + 0.5) * cell
+            for cx in x0..x1 {
+                let px = (cx.to_f32() + 0.5) * cell
+                let dx = px - gx
+                let dy = py - gy
+                let lit = glow_cell(cx, cy, (dx * dx + dy * dy).sqrt() / r, f)
+                if lit is .Some(ink) && ink == inks[k] && at + 2 <= out.len {
+                    out[at] = px
+                    out[at + 1] = py
+                    at += 2
+                }
+            }
+        }
+        counts[k] = ((at - begin) / 2).to_u32()
+    }
+    counts
+}
+
+priv fn cell_index(x: f32) -> u32 { if x <= 0.0 { 0 } else { x.to_u32() } }

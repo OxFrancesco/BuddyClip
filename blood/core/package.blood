@@ -1,0 +1,8 @@
+/// The encrypted channel, the device mesh, the beam and its dithered glow.
+Package {
+    name: "buddyclip.core"
+    caps: [.Net, .Random, .Clock, .Scheduler]
+    deps: [Dep { name: "image", source: .Blood }]
+    /// Reads a caller's address, to refuse anyone outside the tailnet.
+    ffi: Ffi { symbols: ["getpeername"] }
+}

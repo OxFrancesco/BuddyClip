@@ -1,0 +1,2 @@
+/// `core` is everything the platforms share. Each app adds only what its system does differently.
+Workspace { members: ["core", "linux", "android"] }

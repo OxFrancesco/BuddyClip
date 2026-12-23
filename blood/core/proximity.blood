@@ -1,0 +1,98 @@
+/// Bluetooth proximity: which of my paired devices is right next to me?
+///
+/// A device advertises one 128-bit service UUID and nothing else, because that is the only thing
+/// iPhones let an app advertise. The UUID comes from the shared key and changes every quarter of
+/// an hour, so paired devices recognise each other and nobody else can follow them around.
+/// Bluetooth never carries clipboard data. It only answers "how close".
+namespace buddyclip.proximity
+
+const SLOT_MS: u64 = 900_000
+/// A phone resting against the laptop.
+const TOUCHING: f32 = -38.0
+/// About the other end of a desk.
+const FAR: f32 = -72.0
+const NEAR_ENTER: f32 = 0.45
+const NEAR_EXIT: f32 = 0.25
+/// Forget a device this long after hearing it last.
+const STALE_MS: u64 = 6_000
+
+priv fn for_slot(key: buddyclip.crypto.Key, device_id: str, slot: u64) -> str {
+    let h = std.hash.Blake3.keyed(key.bytes)
+    h.update(b"buddyclip-v2-ble-beacon:")
+    let b = std.bytes.Bytes.new()
+    b.push_u64_be(slot)
+    h.update(b)
+    h.update(device_id)
+    let d = h.finish()
+    // Shaped like any other random UUID.
+    d[6] = (d[6] & 0x0f) | 0x40
+    d[8] = (d[8] & 0x3f) | 0x80
+    let out: str = ""
+    for i in 0..16u64 {
+        if i == 4 || i == 6 || i == 8 || i == 10 { out.push("-") }
+        out.push(std.text.from_utf8_slice([std.enc.hex_digit_lower(d[i].to_u64() >> 4), std.enc.hex_digit_lower(d[i].to_u64() & 15)]) ?? "")
+    }
+    out
+}
+
+/// What this device advertises right now.
+pub fn beacon(key: buddyclip.crypto.Key, device_id: str, now_ms: u64) -> str { for_slot(key, device_id, now_ms / SLOT_MS) }
+
+/// When that changes.
+pub fn next_change_ms(now_ms: u64) -> u64 { (now_ms / SLOT_MS + 1) * SLOT_MS }
+
+/// What another device may be advertising, allowing for clocks that disagree.
+pub fn accepted(key: buddyclip.crypto.Key, device_id: str, now_ms: u64) -> [str; 3] {
+    let slot = now_ms / SLOT_MS
+    [for_slot(key, device_id, slot - std.num.min(slot, 1)), for_slot(key, device_id, slot), for_slot(key, device_id, slot + 1)]
+}
+
+priv struct Reading { id: str, rssi: f32, near: bool, heard_ms: u64 }
+
+/// Turns jumpy signal strengths into a steady closeness for each device.
+pub struct Tracker { priv readings: Vec<Reading> = [] }
+
+@derive(Eq, Show)
+pub struct Closeness {
+    pub device_id: str
+    /// 0 is far, 1 is touching.
+    pub level: f32
+    pub near: bool
+}
+
+pub fn Tracker.new() -> Tracker { Tracker {} }
+
+priv fn level(rssi: f32) -> f32 { std.num.clamp((rssi - FAR) / (TOUCHING - FAR), 0.0, 1.0) }
+
+pub fn Tracker.hear(mut t: Tracker, device_id: str, rssi: i32, now_ms: u64) -> Option<Closeness> {
+    // 127 means "unknown", and nothing real is above zero.
+    if rssi >= 0 || rssi < -120 { return .None }
+    let x = rssi.to_f32()
+    let at = t.readings.len()
+    for i in 0..t.readings.len() { if t.readings[i].id == device_id { at = i } }
+    if at == t.readings.len() { t.readings.push(Reading { id: device_id.clone(), rssi: x, near: false, heard_ms: now_ms }) }
+    let old = t.readings[at].rssi
+    if now_ms > t.readings[at].heard_ms + STALE_MS {
+        t.readings[at].rssi = x
+        t.readings[at].near = false
+    } else {
+        // Hands and bodies only ever weaken the signal, so believe a rise faster than a fall.
+        t.readings[at].rssi = old + (x - old) * (if x > old { 0.5 } else { 0.18 })
+    }
+    t.readings[at].heard_ms = now_ms
+    let l = level(t.readings[at].rssi)
+    let near = l > (if t.readings[at].near { NEAR_EXIT } else { NEAR_ENTER })
+    t.readings[at].near = near
+    .Some(Closeness { device_id: device_id.clone(), level: l, near })
+}
+
+/// The closest device that is near right now.
+pub fn Tracker.nearest(t: Tracker, now_ms: u64) -> Option<Closeness> {
+    let best: Option<Closeness> = .None
+    for r in t.readings {
+        if !r.near || now_ms > r.heard_ms + STALE_MS { continue }
+        let better = if best is .Some(b) { level(r.rssi) > b.level } else { true }
+        if better { best = .Some(Closeness { device_id: r.id.clone(), level: level(r.rssi), near: true }) }
+    }
+    best
+}

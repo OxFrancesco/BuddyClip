@@ -55,6 +55,7 @@ const HELP: str = """
     BuddyClip: one clipboard for all your devices, over Tailscale.
 
       buddyclip daemon             run in the background (normally started by systemd)
+      buddyclip pair               show the code that adds another device
       buddyclip status             this device and the ones connected
       buddyclip copy [TEXT]        copy TEXT, or what is piped in, on every device
       buddyclip paste              print the newest item
@@ -123,6 +124,21 @@ priv fn beam(args: Vec<str>) -> u8 needs { All } {
     ask(buddyclip.local.Head { cmd: "beam", mime: mime_of(file), file_name: .Some(base_name(file)), to: move to }, bytes)
 }
 
+/// Shows the code to scan with another device.
+priv fn pair() -> u8 needs { All } {
+    let folder = buddyclip.settings.folder()
+    let settings = try { buddyclip.settings.load("$folder/config.toml")? } catch { _ => { return complain("not set up yet: there is no $folder/config.toml") } }
+    let ip: str = match settings.address {
+        .Some(a) => a.clone()
+        .None => match buddyclip.node.tailnet_address() { .Some(found) => found.text(), .None => "" }
+    }
+    if ip.is_empty() { return complain("Tailscale is off. Turn it on, then try again.") }
+    let code = buddyclip.pairing.write(settings.key, "$ip:${settings.port}", settings.device_name)
+    if buddyclip.qr.encode(code) is .Some(q) { say(q.text()) }
+    say("Scan this with BuddyClip on the other device, or paste this code there:\n$code\n\nAnyone who has it and is on your Tailscale network can read your clipboard.")
+    0
+}
+
 priv fn daemon(folder: str) -> u8 needs { All } {
     let settings = try { buddyclip.settings.load("$folder/config.toml")? } catch {
         buddyclip.settings.Error.Missing => { return complain("not set up yet: there is no $folder/config.toml") }
@@ -157,6 +173,7 @@ priv fn dispatch() -> u8 needs { All } {
     }
     if cmd == "daemon" { return daemon(buddyclip.settings.folder()) }
     if cmd == "changed" { return changed() }
+    if cmd == "pair" { return pair() }
     if cmd == "beam" { return beam(args) }
     if cmd == "status" || cmd == "paste" || cmd == "history" || cmd == "clear" || cmd == "demo" {
         return ask(buddyclip.local.Head { cmd: move cmd }, [])

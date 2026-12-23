@@ -12,6 +12,8 @@ pub struct Settings {
     pub notifications: bool
     pub sync_images: bool
     pub skip_sensitive: bool
+    /// Let phones feel how close this computer is.
+    pub bluetooth: bool
 }
 
 @derive(Copy, Eq, Show)
@@ -61,6 +63,7 @@ pub fn load(path: str) -> Settings needs { std.sys.Fs } fails { Error } {
         notifications: doc.get_bool("notifications") ?? true,
         sync_images: doc.get_bool("sync_images") ?? true,
         skip_sensitive: doc.get_bool("skip_sensitive") ?? true,
+        bluetooth: doc.get_bool("bluetooth") ?? true,
     }
 }
 

@@ -10,10 +10,12 @@ android {
 
     defaultConfig {
         applicationId = "dev.buddyclip.app"
-        minSdk = 26
+        // `-PidSuffix=.next` builds a copy that installs beside the real app, for testing.
+        applicationIdSuffix = findProperty("idSuffix") as String?
+        minSdk = 28
         targetSdk = 36
-        versionCode = 5
-        versionName = "0.1.4"
+        versionCode = 7
+        versionName = "0.2.0"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
@@ -51,7 +53,6 @@ android {
 dependencies {
     implementation(platform("androidx.compose:compose-bom:2026.09.00"))
     implementation("androidx.compose.material3:material3:1.5.0-alpha29")
-    implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-tooling-preview")
