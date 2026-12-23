@@ -60,6 +60,8 @@ jobs:
           BUDDYCLIP_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
         run: |
           test -n "$KEYSTORE_B64" || { echo "the signing key is missing"; exit 1; }
+          # The runner points at an older NDK, whose compiler refuses Blood's output.
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865"
           export BUDDYCLIP_KEYSTORE="$RUNNER_TEMP/release.p12"
           echo "$KEYSTORE_B64" | base64 -d > "$BUDDYCLIP_KEYSTORE"
           ./scripts/build-apk.sh
