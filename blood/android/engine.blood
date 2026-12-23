@@ -262,14 +262,15 @@ pub fn bc_scene_land(mut s: buddyclip.beam.Scene, id: u64, ok: i32, now: f64) { 
 @export("bc_beam_key")
 pub fn bc_beam_key(id: [u8]) -> u64 { buddyclip.beam.beam_key(std.text.from_utf8_lossy(id)) }
 
-/// Draws one moment. `out` gets 13 numbers, then the x, y centres of the lit cells. Returns 1
+/// Draws one moment. `out` gets 15 numbers, then the x, y centres of the lit cells. Returns 1
 /// while there is something to draw.
 @export("bc_scene_frame")
-pub fn bc_scene_frame(mut s: buddyclip.beam.Scene, now: f64, w: f32, h: f32, cell: f32, mut out: [f32]) -> i32 {
+pub fn bc_scene_frame(mut s: buddyclip.beam.Scene, now: f64, w: f32, h: f32, cell: f32, land_y: f32, mut out: [f32]) -> i32 {
     if out.len < 16 || h < 1.0 { return 0 }
+    s.land_y = land_y / h
     let .Some(f) = s.frame(now, w / h) else { return 0 }
     let n = buddyclip.beam.glow_points(f, w, h, cell, mut out, 16)
-    let head: [f32; 13] = [n[0].to_f32(), n[1].to_f32(), n[2].to_f32(), f.item_x, f.item_y, f.item_scale, f.item_cover, f.trail_x, f.trail_y, f.pill, f.check, if f.failed { 1.0 } else { 0.0 }, f.intensity]
-    for i in 0..13u64 { out[i] = head[i] }
+    let head: [f32; 15] = [n[0].to_f32(), n[1].to_f32(), n[2].to_f32(), f.item_x, f.item_y, f.item_scale, f.item_cover, f.trail_x, f.trail_y, f.pill, f.check, if f.failed { 1.0 } else { 0.0 }, f.intensity, f.gulp, f.kept]
+    for i in 0..15u64 { out[i] = head[i] }
     1
 }

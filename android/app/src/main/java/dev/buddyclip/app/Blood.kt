@@ -31,7 +31,7 @@ object Blood {
     private external fun sceneRelease(scene: ByteBuffer, id: Long, now: Double)
     private external fun sceneLand(scene: ByteBuffer, id: Long, ok: Boolean, now: Double)
     private external fun beamKey(id: ByteArray): Long
-    private external fun sceneFrame(scene: ByteBuffer, now: Double, w: Float, h: Float, cell: Float, out: FloatArray): Boolean
+    private external fun sceneFrame(scene: ByteBuffer, now: Double, w: Float, h: Float, cell: Float, landY: Float, out: FloatArray): Boolean
 
     @Serializable
     private data class Question(val ask: String, val text: String = "", val key: String = "", val name: String = "")
@@ -76,8 +76,8 @@ object Blood {
         fun release(id: String) = sceneRelease(memory, beamKey(id.toByteArray()), now())
         fun land(id: String, ok: Boolean) = sceneLand(memory, beamKey(id.toByteArray()), ok, now())
 
-        /** Fills [out]. False when there is nothing to draw. */
-        fun frame(w: Float, h: Float, cell: Float) = sceneFrame(memory, now(), w, h, cell, out)
+        /** Fills [out]. False when there is nothing to draw. Items land [landY] pixels from the top. */
+        fun frame(w: Float, h: Float, cell: Float, landY: Float) = sceneFrame(memory, now(), w, h, cell, landY, out)
     }
 }
 

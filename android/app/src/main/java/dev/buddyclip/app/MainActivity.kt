@@ -30,7 +30,6 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -54,6 +53,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Switch
@@ -186,8 +186,9 @@ private fun App(note: String?, say: (String?) -> Unit, sendClipboard: () -> Unit
 
     Box(Modifier.fillMaxSize().background(Look.colors.background)) {
         Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
-            Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 6.dp).height(56.dp), verticalAlignment = Alignment.CenterVertically) {
-                Words("BuddyClip", Modifier.weight(1f), Type.Page)
+            Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 6.dp).height(56.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (config.isPaired) Machine(hand)
+                Words("BuddyClip", Modifier.weight(1f), Type.Page, lines = 1)
                 if (config.isPaired) IconAction(Glyph.Settings, "Settings") { sheet = Sheet.Settings }
             }
             if (config.isPaired) Home(hand, sendClipboard) else Welcome(scan, { SyncRepository.startGroup(); sheet = Sheet.Code }, { say(pair(it)) })
@@ -237,7 +238,7 @@ private fun Home(hand: BeamHand, sendClipboard: () -> Unit) {
     var files by rememberSaveable { mutableStateOf(emptyList<Uri>()) }
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { files = (it + files).distinct() }
     Column(Modifier.fillMaxSize()) {
-        Devices(hand)
+        TailscaleOff()
         Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp).fillMaxWidth().clip(Corner).background(Look.colors.secondary).padding(3.dp)) {
             for (t in Tab.entries) {
                 val on = t == tab
@@ -263,47 +264,66 @@ private fun Home(hand: BeamHand, sendClipboard: () -> Unit) {
     }
 }
 
-/** Who is connected. The one an item will go to stands out; holding the phone close picks it. */
+/**
+ * Where things go. Green outline when it is connected, red when it isn't. Holding the phone close
+ * to another device switches to it, and a tap offers the rest.
+ */
 @Composable
-private fun Devices(hand: BeamHand) {
+private fun Machine(hand: BeamHand) {
     val devices by SyncRepository.devices.collectAsState()
-    val address by SyncRepository.address.collectAsState()
     val near by SyncRepository.near.collectAsState()
     val config by SyncRepository.config.collectAsState()
-    val context = LocalContext.current
     val c = Look.colors
-    if (devices.isEmpty()) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp).height(48.dp), verticalAlignment = Alignment.CenterVertically) {
-            val off = address == null
-            val name = config.hostName.ifBlank { config.known.firstOrNull()?.name ?: "another device" }
-            Words(if (off) "Tailscale is off" else "Looking for $name", Modifier.weight(1f), color = if (off) c.warning else c.mutedForeground)
-            if (off) {
-                Action("Turn on", {
-                    val open = context.packageManager.getLaunchIntentForPackage("com.tailscale.ipn")
-                        ?: Intent(Intent.ACTION_VIEW, Uri.parse("https://tailscale.com/download/android"))
-                    context.startActivity(open)
-                })
+    var choosing by remember { mutableStateOf(false) }
+    val aim = remember(near, devices, hand.chosen) { hand.aim() ?: devices.firstOrNull() }
+    val name = aim?.name ?: config.hostName.ifBlank { config.known.firstOrNull()?.name ?: "No device" }
+    val outline by animateColorAsState(if (aim != null) c.success else c.destructive, tween(180, easing = Look.EaseOut), label = "status")
+    Box {
+        Row(
+            Modifier.clip(Corner).border(1.5.dp, outline, Corner)
+                .clickable(role = Role.Button) { if (devices.size > 1) choosing = true else SyncRepository.reconnect() }
+                .semantics(mergeDescendants = true) { contentDescription = "$name, ${if (aim != null) "connected" else "not connected"}" }
+                .height(36.dp).padding(horizontal = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
+        ) {
+            Mark(symbol(aim?.platform ?: config.known.firstOrNull()?.platform), size = 17.dp)
+            Words(name, Modifier.widthIn(max = 130.dp), Type.Label, lines = 1)
+        }
+        DropdownMenu(choosing, { choosing = false }, shape = Corner, containerColor = c.popover) {
+            for (d in devices) {
+                Row(
+                    Modifier.clickable(enabled = d.canBeam) { hand.chosen = d.id; choosing = false }.widthIn(min = 200.dp).height(44.dp).padding(horizontal = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Mark(symbol(d.platform), size = 18.dp)
+                    Words(d.name, Modifier.widthIn(max = 180.dp), if (d.id == aim?.id) Type.Label else Type.Body, lines = 1)
+                    if (!d.canBeam) Words("Needs an update", style = Type.Small, color = c.metaForeground)
+                }
             }
         }
-        return
     }
-    val aim = remember(near, devices, hand.chosen) { hand.aim() }
-    Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 2.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        for (d in devices) {
-            val on = d.id == aim?.id
-            val close = near[d.id]?.near == true
-            Row(
-                Modifier.clip(Corner).background(if (on) c.secondary else Color.Transparent).border(1.dp, if (on) Color.Transparent else c.border, Corner)
-                    .clickable(enabled = d.canBeam, role = Role.RadioButton) { hand.chosen = d.id }.height(44.dp).padding(horizontal = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Mark(if (d.platform == "android" || d.platform == "ios") Glyph.Phone else Glyph.Laptop, size = 18.dp)
-                Words(d.name, Modifier.widthIn(max = 180.dp), Type.Label, lines = 1)
-                if (close) Words("Nearby", style = Type.Small, color = c.success)
-                if (!d.canBeam) Words("Needs an update", style = Type.Small, color = c.metaForeground)
-            }
-        }
+}
+
+private fun symbol(platform: String?) = if (platform == "android" || platform == "ios") Glyph.Phone else Glyph.Laptop
+
+/** Shown only while Tailscale is off, because nothing works without it. */
+@Composable
+private fun TailscaleOff() {
+    val address by SyncRepository.address.collectAsState()
+    val context = LocalContext.current
+    // It takes a moment to find the address when the app starts.
+    var waited by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { delay(1_500); waited = true }
+    if (address != null || !waited) return
+    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp).height(48.dp), verticalAlignment = Alignment.CenterVertically) {
+        Words("Tailscale is off", Modifier.weight(1f), color = Look.colors.warning)
+        Action("Turn on", {
+            val open = context.packageManager.getLaunchIntentForPackage("com.tailscale.ipn")
+                ?: Intent(Intent.ACTION_VIEW, Uri.parse("https://tailscale.com/download/android"))
+            context.startActivity(open)
+        })
     }
 }
 

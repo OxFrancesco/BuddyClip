@@ -41,7 +41,19 @@ pub struct Overlay {
     priv wants_frame: bool = false
     priv callback: u32 = 0
     priv lost: bool = false
+    priv notched: bool
 }
+
+/// MacBooks with a notch have the strip beside it on top of a 16:10 screen. When Linux hides
+/// that strip the picture is plain 16:10 and there is no notch to work around.
+priv fn notch_of(notched: bool, w: u64, h: u64) -> Option<buddyclip.paint.Notch> {
+    if !notched || h * 16 <= w * 10 + 160 { return .None }
+    // The cut-out is as tall as the strip, less a little, and 370 pixels wide on every model.
+    .Some(buddyclip.paint.Notch { w: 376, h: h - w * 10 / 16 - 6 })
+}
+
+/// Where items land, as a share of the screen's height.
+pub fn Overlay.landing(o: Overlay) -> f32 { o.canvas.landing() / std.num.max(o.canvas.h, 1).to_f32() }
 
 priv fn new_id(mut o: Overlay) -> u32 {
     let id = o.next
@@ -117,7 +129,10 @@ priv fn on_event(mut o: Overlay, object: u32, op: u32, at: u64, end: u64) {
             let h = word(o.inbox, at + 8).to_u64()
             let layer = o.layer
             request(mut o, layer, 6, [serial])
-            if w > 0 && h > 0 && o.canvas.w == 0 { o.canvas = buddyclip.paint.Canvas.new(w * o.scale, h * o.scale, o.scale) }
+            if w > 0 && h > 0 && o.canvas.w == 0 {
+                o.canvas = buddyclip.paint.Canvas.new(w * o.scale, h * o.scale, o.scale)
+                o.canvas.notch = notch_of(o.notched, o.canvas.w, o.canvas.h)
+            }
         }
         if op == 1 { o.lost = true }
     } else if op == 0 && (object == o.buffers[0].id || object == o.buffers[1].id) {
@@ -170,7 +185,8 @@ priv fn round_trip(mut o: Overlay) needs { std.sys.Net } fails { Error } {
     }
 }
 
-pub fn Overlay.open() -> Overlay needs { Host } fails { Error } {
+/// `notched` says whether this computer's own screen has a camera notch.
+pub fn Overlay.open(notched: bool) -> Overlay needs { Host } fails { Error } {
     let dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
     let name = std.sys.Env.var("WAYLAND_DISPLAY") ?? ""
     if name.is_empty() { fail .NoWayland }
@@ -181,6 +197,7 @@ pub fn Overlay.open() -> Overlay needs { Host } fails { Error } {
         out: std.bytes.Bytes.new(),
         inbox: std.bytes.Bytes.new(),
         canvas: buddyclip.paint.Canvas.new(0, 0, 1),
+        notched,
     }
     try { start(mut o)? } catch { e => {
         o.close()

@@ -106,8 +106,12 @@ pub struct Frame {
     /// The streak behind a moving item, as a share of the screen.
     pub trail_x: f32 = 0.0
     pub trail_y: f32 = 0.0
-    /// 0..1 how far the landing pill is open.
+    /// 0..1 how far the island at the top is open.
     pub pill: f32 = 0.0
+    /// 0..1, a short swell of the island as it swallows the item.
+    pub gulp: f32 = 0.0
+    /// 0..1 how much of the small preview inside the island has appeared.
+    pub kept: f32 = 0.0
     /// 0..1 how much of the check mark is drawn.
     pub check: f32 = 0.0
     pub failed: bool = false
@@ -125,7 +129,6 @@ const PAYLOAD_WAIT: f32 = 30.0
 /// A phone that vanishes mid-drag must not leave the glow on this screen.
 const HOVER_WAIT: f32 = 2.5
 const LAND_X: f32 = 0.5
-const LAND_Y: f32 = 0.03
 
 @derive(Copy, Eq)
 pub enum Side {
@@ -171,7 +174,8 @@ pub struct Scene {
     failed: u32 = 0
     /// 1 keeps the glow and the fades and drops the flight.
     pub still: u32 = 0
-    pad: u32 = 0
+    /// Where the item goes: the middle of the notch or camera hole, as a share of the height.
+    pub land_y: f32 = 0.02
 }
 
 pub fn Scene.new(side: Side) -> Scene { Scene { receiving: if side == .Receiver { 1 } else { 0 } } }
@@ -322,19 +326,23 @@ priv fn fly(mut f: Frame, s: Scene, t: f32, since_landed: f32, aspect: f32, nx: 
         let u = 1.0 - a
         let w = 1.0 - b
         f.item_x = u * u * x0 + 2.0 * u * a * x1 + a * a * LAND_X
-        f.item_y = u * u * y0 + 2.0 * u * a * y1 + a * a * LAND_Y
+        f.item_y = u * u * y0 + 2.0 * u * a * y1 + a * a * s.land_y
         f.trail_x = f.item_x - (w * w * x0 + 2.0 * w * b * x1 + b * b * LAND_X)
-        f.trail_y = f.item_y - (w * w * y0 + 2.0 * w * b * y1 + b * b * LAND_Y)
+        f.trail_y = f.item_y - (w * w * y0 + 2.0 * w * b * y1 + b * b * s.land_y)
         f.item_scale = mix(1.0, 0.24, smooth(0.35, 1.0, raw))
         f.item_cover = std.num.max(f.item_cover, smooth(0.0, 0.10, t)) * (1.0 - smooth(0.88, 1.0, raw))
     }
-    f.pill = smooth(0.18, 0.40, t)
+    // The island opens while the item is on its way, so it is ready to take it.
+    f.pill = ease(t / 0.42)
     if since_landed >= 0.0 {
         let touchdown = FLY_START + FLY * (if (s.still == 1) { 0.3 } else { 0.95 })
         let since = std.num.min(since_landed, t - touchdown)
         f.check = smooth(0.0, 0.28, since)
         f.failed = s.failed == 1
-        f.pill = f.pill * (1.0 - smooth(PILL_HOLD - 0.35, PILL_HOLD - 0.05, since))
+        let inside = t - touchdown
+        f.kept = smooth(0.0, 0.20, inside)
+        f.gulp = if s.still == 1 { 0.0 } else { smooth(0.0, 0.09, inside) * (1.0 - smooth(0.09, 0.34, inside)) }
+        f.pill = f.pill * (1.0 - ease((since - PILL_HOLD + 0.45) / 0.40))
     }
 }
 

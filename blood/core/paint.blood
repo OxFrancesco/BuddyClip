@@ -15,6 +15,7 @@ pub struct Canvas {
     /// Pixels per density-independent pixel.
     pub scale: u64
     pub pixels: Vec<u8>
+    pub notch: Option<Notch> = .None
     /// Rows drawn last time, to be wiped before the next frame.
     priv from: u64 = 0
     priv to: u64 = 0
@@ -152,25 +153,66 @@ priv fn line_cover(x: f32, y: f32, ax: f32, ay: f32, bx: f32, by: f32, half: f32
     std.num.clamp(half + 0.5 - (dx * dx + dy * dy).sqrt(), 0.0, 1.0)
 }
 
-/// The pill the item lands in, with a check mark that draws itself.
-priv fn pill(mut c: Canvas, f: buddyclip.beam.Frame, theme: buddyclip.beam.Theme) {
+/// The camera notch of a MacBook, in pixels.
+@derive(Copy, Eq)
+pub struct Notch { pub w: u64, pub h: u64 }
+
+/// Middle of the island, in pixels from the top.
+pub fn Canvas.landing(c: Canvas) -> f32 {
+    if c.notch is .Some(n) { n.h.to_f32() / 2.0 } else { 17.0 * c.scale.to_f32() }
+}
+
+/// The black shape at the top that takes the item in. With a notch it is the notch itself,
+/// growing sideways. Without one it comes down from the top edge.
+priv fn island(mut c: Canvas, f: buddyclip.beam.Frame, theme: buddyclip.beam.Theme, item: Option<Picture>) {
     if f.pill <= 0.0 { return }
     let s = c.scale.to_f32()
+    let real = c.notch is .Some(_)
+    let (rest_w, rest_h): (f32, f32) = if c.notch is .Some(n) { (n.w.to_f32(), n.h.to_f32()) } else { (0.0, 34.0 * s) }
+    let ear = 58.0 * s
+    let w = rest_w + 2.0 * ear * f.pill + 10.0 * s * f.gulp
+    let h = (if real { rest_h } else { rest_h * f.pill }) + 7.0 * s * f.gulp
     let cx = c.w.to_f32() / 2.0
-    let cy = 26.0 * s
-    let hw = (18.0 + 26.0 * f.pill) * s
-    let hh = 16.0 * s
-    cover_rows(mut c, cy - hh - s, cy + hh + s)
+    let round = std.num.min(12.0 * s, h / 2.0)
+    let flare = 7.0 * s
+    let body: u32 = if real { 0x000000 } else { theme.pill }
+    let ink: u32 = if real { 0xeeeff1 } else { theme.on_pill }
+    cover_rows(mut c, 0.0, h + 2.0)
+    let left = cx - w / 2.0
+    for py in 0..to_u(h + 2.0) {
+        let y = py.to_f32() + 0.5
+        for px in to_u(left - flare - 1.0)..to_u(cx + w / 2.0 + flare + 2.0) {
+            let x = (px.to_f32() + 0.5 - cx).abs()
+            // The box continues above the screen, so only its lower corners are round.
+            let k = box_cover(x, y - (h - round * 2.0) / 2.0, w / 2.0, (h + round * 2.0) / 2.0, round)
+            // Where it meets the top edge it flares out, as the real notch does.
+            let over = x - w / 2.0
+            let fy = flare - y
+            let corner = if over > 0.0 && over < flare && y < flare { std.num.clamp(0.5 - (flare - ((over - flare) * (over - flare) + (y - flare) * (y - flare)).sqrt()), 0.0, 1.0) } else { 0.0 }
+            let a = std.num.max(k, if fy > 0.0 { corner } else { 0.0 })
+            if a > 0.0 { put(mut c, px, py, body, a) }
+        }
+    }
+
+    let mid = c.landing() + 2.0 * s * f.gulp
+    let side = rest_w / 2.0 + ear * f.pill * 0.52
+    let seen = std.num.clamp((f.pill - 0.6) / 0.4, 0.0, 1.0)
+    if item is .Some(p) {
+        let zoom = 28.0 * s / std.num.max(std.num.max(p.w, p.h), 1).to_f32()
+        stamp(mut c, p, cx - side, mid, zoom, f.kept * seen)
+    }
+    // A coral dot while it is on its way becomes the check mark once it is here.
+    let mx = cx + side
     let k = f.check
     let half = 1.0 * s
-    for py in to_u(cy - hh - 1.0)..to_u(cy + hh + 2.0) {
-        let y = py.to_f32() + 0.5 - cy
-        for px in to_u(cx - hw - 1.0)..to_u(cx + hw + 2.0) {
-            let x = px.to_f32() + 0.5 - cx
-            let body = box_cover(x, y, hw, hh, hh)
-            if body <= 0.0 { continue }
-            put(mut c, px, py, theme.outline, body * f.pill)
-            put(mut c, px, py, theme.pill, box_cover(x, y, hw - s, hh - s, hh - s) * f.pill)
+    for py in to_u(mid - 9.0 * s)..to_u(mid + 9.0 * s) {
+        let y = py.to_f32() + 0.5 - mid
+        for px in to_u(mx - 9.0 * s)..to_u(mx + 9.0 * s) {
+            let x = px.to_f32() + 0.5 - mx
+            if k < 1.0 {
+                let r = 3.0 * s * (1.0 - k)
+                put(mut c, px, py, theme.coral, std.num.clamp(r + 0.5 - (x * x + y * y).sqrt(), 0.0, 1.0) * seen)
+            }
             if k <= 0.0 { continue }
             let mark: f32 = if f.failed {
                 let one = line_cover(x, y, -4.5 * s, -4.5 * s, (-4.5 + 9.0 * k) * s, (-4.5 + 9.0 * k) * s, half)
@@ -179,11 +221,11 @@ priv fn pill(mut c: Canvas, f: buddyclip.beam.Frame, theme: buddyclip.beam.Theme
             } else {
                 let a = std.num.min(k / 0.4, 1.0)
                 let b = std.num.max((k - 0.4) / 0.6, 0.0)
-                let short = line_cover(x, y, -6.0 * s, 0.0, (-6.0 + 4.0 * a) * s, 4.0 * a * s, half)
-                let long = if b > 0.0 { line_cover(x, y, -2.0 * s, 4.0 * s, (-2.0 + 8.0 * b) * s, (4.0 - 9.0 * b) * s, half) } else { 0.0 }
+                let short = line_cover(x, y, -6.0 * s, 0.5 * s, (-6.0 + 4.0 * a) * s, (0.5 + 4.0 * a) * s, half)
+                let long = if b > 0.0 { line_cover(x, y, -2.0 * s, 4.5 * s, (-2.0 + 8.0 * b) * s, (4.5 - 9.0 * b) * s, half) } else { 0.0 }
                 std.num.max(short, long)
             }
-            put(mut c, px, py, if f.failed { theme.coral } else { theme.on_pill }, mark * f.pill)
+            put(mut c, px, py, if f.failed { theme.coral } else { ink }, mark * seen)
         }
     }
 }
@@ -195,7 +237,6 @@ pub fn Canvas.draw(mut c: Canvas, f: buddyclip.beam.Frame, theme: buddyclip.beam
     c.from = 0
     c.to = 0
     glow(mut c, f, theme)
-    pill(mut c, f, theme)
     if item is .Some(p) {
         let w = c.w.to_f32()
         let h = c.h.to_f32()
@@ -208,6 +249,8 @@ pub fn Canvas.draw(mut c: Canvas, f: buddyclip.beam.Frame, theme: buddyclip.beam
         }
         stamp(mut c, p, f.item_x * w, f.item_y * h, f.item_scale, f.item_cover)
     }
+    // Last, so the item disappears behind it.
+    island(mut c, f, theme, item)
     if old.to == old.from { return Rows { from: c.from, to: c.to } }
     if c.to == c.from { return old }
     Rows { from: std.num.min(old.from, c.from), to: std.num.max(old.to, c.to) }

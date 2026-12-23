@@ -27,6 +27,8 @@ priv struct Running {
     theme: buddyclip.beam.Theme = buddyclip.beam.GRAPHITE
     sent: u64 = 0
     received: u64 = 0
+    /// A received photo that still has to be offered as PNG.
+    jpeg: Vec<u8> = []
     /// When `buddyclip demo` started, or -1.
     demo: f64 = -1.0
 }
@@ -49,6 +51,7 @@ priv fn copied_here(mut r: Running, mime: str, move payload: Vec<u8>) needs { Ho
     let hash = buddyclip.protocol.content_hash(buddyclip.protocol.normal_mime(mime), payload)
     if hash == r.on_clipboard { return }
     r.on_clipboard = hash.clone()
+    r.jpeg = []
     let now = buddyclip.channel.now_ms()
     if now < r.started_ms + SETTLE_MS { return }
     try {
@@ -91,6 +94,7 @@ priv fn file_uri(path: str) -> str {
 priv fn take_in(mut r: Running, clip: buddyclip.protocol.Clip) -> bool needs { Host } {
     if clip.is_text() || clip.is_image() {
         r.on_clipboard = clip.meta.content_hash.clone()
+        r.jpeg = if r.has_desktop && clip.is_image() && clip.meta.mime_type != "image/png" { clip.payload.clone() } else { [] }
         // Without a desktop, `buddyclip paste` is the clipboard.
         return !r.has_desktop || buddyclip.clipboard.write(clip.meta.mime_type, clip.payload)
     }
@@ -151,6 +155,24 @@ priv fn demo(mut r: Running) needs { std.sys.Clock } {
     r.demo = -1.0
 }
 
+/// Apple laptops from late 2021 on.
+priv fn has_notch() -> bool needs { std.sys.Fs } {
+    let model = try { std.sys.Fs.read_text("/sys/firmware/devicetree/base/model")? } catch { _ => "" }
+    model.contains("MacBook Pro (14-inch") || model.contains("MacBook Pro (16-inch") || model.contains("MacBook Air (13-inch, M2") || model.contains("MacBook Air (15-inch")
+}
+
+/// Many clipboard managers and apps only take PNG, and phones send JPEG. Once the beam is over
+/// there is time to convert, so the picture is offered again in the form they accept.
+priv fn offer_png(mut r: Running) needs { Host } {
+    if r.scene.active() || r.jpeg.is_empty() { return }
+    let jpeg = std.mem.replace(mut r.jpeg, [])
+    try {
+        let png = image.png_encode(image.decode(jpeg, image.Caps.default())?)?
+        r.on_clipboard = buddyclip.protocol.content_hash("image/png", png)
+        let _ = buddyclip.clipboard.write("image/png", png)
+    } catch { _ => log("could not convert a picture to PNG") }
+}
+
 /// Opens the overlay when a beam starts, draws while it runs, and closes it after.
 priv fn play(mut r: Running) needs { Host } {
     if !r.scene.active() {
@@ -161,8 +183,11 @@ priv fn play(mut r: Running) needs { Host } {
     }
     if r.overlay is .None && !r.overlay_failed {
         r.theme = if buddyclip.clipboard.prefers_light() { buddyclip.beam.PAPER } else { buddyclip.beam.GRAPHITE }
-        match move (try buddyclip.overlay.Overlay.open()) {
-            .Ok(o) => r.overlay = .Some(move o)
+        match move (try buddyclip.overlay.Overlay.open(has_notch())) {
+            .Ok(o) => {
+                r.scene.land_y = o.landing()
+                r.overlay = .Some(move o)
+            }
             .Err(e) => {
                 log("no overlay: $e")
                 r.overlay_failed = true
@@ -396,6 +421,7 @@ pub fn run(move settings: buddyclip.settings.Settings, folder: str, socket: str,
         }
         demo(mut r)
         play(mut r)
+        offer_png(mut r)
     }
 
     close_overlay(mut r)

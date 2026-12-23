@@ -5,7 +5,7 @@
 # Usage: desktop.sh BINARY OUTPUT_DIR
 # Needs sway, grim, wl-clipboard, and sudo once for two Tailscale-range loopback addresses.
 set -u
-BIN=$(realpath "$1"); mkdir -p "$2"; OUT=$(realpath "$2"); WORK=$(mktemp -d); FAILED=0
+HERE=$(realpath "$(dirname "$0")"); BIN=$(realpath "$1"); mkdir -p "$2"; OUT=$(realpath "$2"); WORK=$(mktemp -d); FAILED=0
 trap 'pkill -f "^$BIN daemon"; pkill -f "$WORK/sway.conf"; pkill -f "wl-paste --watch $BIN"; rm -rf "$WORK"' EXIT
 for n in 1 2; do sudo ip addr add 100.64.0.$n/32 dev lo 2>/dev/null; done
 KEY=$(head -c 32 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=')
@@ -43,7 +43,12 @@ sleep 3
 for i in $(seq -w 0 27); do desk grim -s 0.5 "$OUT/beam-$i.png"; sleep 0.03; done
 wait $PHONE; check "the beam lands" "$(cat "$OUT/phone.log")" "landed"
 check "and is on the clipboard as a picture" "$(desk wl-paste --list-types | head -1)" "image/png"
-sleep 1
+sleep 3
+cp "$HERE/photo.jpg" "$WORK/photo.jpg"
+as other "$BIN" beam "$WORK/photo.jpg" > /dev/null
+check "a JPEG photo is offered as PNG too" "$(until_is 'desk wl-paste --list-types | head -1' image/jpeg; sleep 4; desk wl-paste --list-types | head -1)" "image/jpeg
+image/png"
+check "and doesn't bounce back" "$(as other "$BIN" history | grep -c "^laptop: Image")" 0
 LAPTOP=$(pgrep -P $SHELL_PID)
 grep -E "VmHWM|VmRSS" "/proc/$LAPTOP/status"
 kill -TERM "$LAPTOP"; wait $SHELL_PID; check "it stops cleanly" "$?" 0

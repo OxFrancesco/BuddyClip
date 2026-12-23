@@ -13,7 +13,7 @@ extern void bc_scene_cancel(void *s, uint64_t id);
 extern void bc_scene_release(void *s, uint64_t id, double now);
 extern void bc_scene_land(void *s, uint64_t id, int32_t ok, double now);
 extern uint64_t bc_beam_key(const uint8_t *id, size_t len);
-extern int32_t bc_scene_frame(void *s, double now, float w, float h, float cell, float *out, size_t len);
+extern int32_t bc_scene_frame(void *s, double now, float w, float h, float cell, float land_y, float *out, size_t len);
 
 // Set only on the engine's own thread, for the length of one `run`.
 static _Thread_local JNIEnv *t_env;
@@ -110,12 +110,12 @@ API(jlong, beamKey)(JNIEnv *env, jobject self, jbyteArray id) {
     (*env)->ReleaseByteArrayElements(env, id, b, JNI_ABORT);
     return (jlong)k;
 }
-API(jboolean, sceneFrame)(JNIEnv *env, jobject self, jobject s, jdouble now, jfloat w, jfloat h, jfloat cell, jfloatArray out) {
+API(jboolean, sceneFrame)(JNIEnv *env, jobject self, jobject s, jdouble now, jfloat w, jfloat h, jfloat cell, jfloat land_y, jfloatArray out) {
     void *scene = SCENE(s); // before the lock below: no other JNI call is allowed while it is held
     jsize n = (*env)->GetArrayLength(env, out);
     float *p = (*env)->GetPrimitiveArrayCritical(env, out, NULL);
     if (!p) return JNI_FALSE;
-    int32_t on = bc_scene_frame(scene, now, w, h, cell, p, (size_t)n);
+    int32_t on = bc_scene_frame(scene, now, w, h, cell, land_y, p, (size_t)n);
     (*env)->ReleasePrimitiveArrayCritical(env, out, p, 0);
     return on != 0;
 }
@@ -141,7 +141,7 @@ int32_t bc_on_load(uint64_t raw) {
         {"sceneRelease", "(" BUF "JD)V", sceneRelease},
         {"sceneLand", "(" BUF "JZD)V", sceneLand},
         {"beamKey", "([B)J", beamKey},
-        {"sceneFrame", "(" BUF "DFFF[F)Z", sceneFrame},
+        {"sceneFrame", "(" BUF "DFFFF[F)Z", sceneFrame},
     };
     if ((*env)->RegisterNatives(env, c, all, sizeof all / sizeof *all) != JNI_OK) return JNI_ERR;
     return JNI_VERSION_1_6;

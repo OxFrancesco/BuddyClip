@@ -6,7 +6,9 @@ import android.graphics.Paint
 import android.util.Base64
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
@@ -22,6 +24,7 @@ import androidx.compose.ui.composed
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
@@ -40,6 +43,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
@@ -237,18 +241,21 @@ fun BeamLayer(hand: BeamHand, modifier: Modifier = Modifier) {
     var frame by remember { mutableLongStateOf(0L) }
     var leaving by remember { mutableStateOf(false) }
     var coming by remember { mutableStateOf(false) }
+    // Middle of the status bar, which is where the camera sits.
+    val bar = WindowInsets.statusBars.getTop(LocalDensity.current)
+    val middle = if (bar > 0) bar / 2f else 24 * LocalDensity.current.density
     val paint = remember { Paint().apply { strokeCap = Paint.Cap.SQUARE; isAntiAlias = false } }
 
     // Runs only while there is something to draw.
-    LaunchedEffect(hand.stir) {
+    LaunchedEffect(hand.stir, middle) {
         var idle = 0
         while (idle < 3) {
             withFrameNanos { frame = it }
             hand.tick(haptics)
             val s = hand.screen
             val cell = cellSize(pixels)
-            leaving = s.width > 0 && hand.outgoing.frame(s.width, s.height, cell)
-            coming = s.width > 0 && hand.incoming.frame(s.width, s.height, cell)
+            leaving = s.width > 0 && hand.outgoing.frame(s.width, s.height, cell, middle)
+            coming = s.width > 0 && hand.incoming.frame(s.width, s.height, cell, middle)
             idle = if (hand.held != null || leaving || coming) 0 else idle + 1
         }
     }
@@ -260,7 +267,7 @@ fun BeamLayer(hand: BeamHand, modifier: Modifier = Modifier) {
         if (leaving) glow(hand.outgoing.out, paint, colors)
         if (coming) {
             glow(hand.incoming.out, paint, colors)
-            arrival(hand.incoming.out, hand.arriving, colors)
+            arrival(hand.incoming.out, hand.arriving, colors, middle)
         }
         hand.held?.let { card(it.picture, hand.finger.x, hand.finger.y, 1.06f, 1f, colors) }
     }
@@ -307,33 +314,38 @@ private fun DrawScope.card(picture: Bitmap?, x: Float, y: Float, scale: Float, a
     }
 }
 
-private fun DrawScope.arrival(out: FloatArray, picture: Bitmap?, c: Palette) {
+/** The item flies in behind an island that opens around the camera, as on the computer. */
+private fun DrawScope.arrival(out: FloatArray, picture: Bitmap?, c: Palette, middle: Float) {
     if (out[6] > 0.01f) card(picture, out[3] * size.width, out[4] * size.height, out[5], out[6], c)
     val open = out[9]
     if (open <= 0f) return
-    val w = (36 + 52 * open).dp.toPx()
-    val h = 32.dp.toPx()
-    val top = 40.dp.toPx()
-    val left = (size.width - w) / 2
-    val round = CornerRadius(h / 2)
-    drawRoundRect(c.popover, Offset(left, top), Size(w, h), round, alpha = open)
-    drawRoundRect(c.input, Offset(left, top), Size(w, h), round, Stroke(1.dp.toPx()), open)
-    val k = out[10]
-    if (k <= 0f) return
     val u = 1.dp.toPx()
+    val gulp = out[13]
+    val w = (28 + 108 * open + 8 * gulp) * u
+    val h = (28 + 5 * open + 6 * gulp) * u
     val x = size.width / 2
-    val y = top + h / 2
+    val shown = (open / 0.2f).coerceAtMost(1f)
+    drawRoundRect(Color.Black, Offset(x - w / 2, middle - h / 2), Size(w, h), CornerRadius(h / 2), alpha = shown)
+    drawRoundRect(c.input, Offset(x - w / 2, middle - h / 2), Size(w, h), CornerRadius(h / 2), Stroke(u), shown)
+    val inside = ((open - 0.6f) / 0.4f).coerceIn(0f, 1f)
+    val side = w / 2 - 22 * u
+    if (picture != null && out[14] > 0f) card(picture, x - side, middle, 0.19f, out[14] * inside, c)
+
+    // A coral dot while it is on its way becomes the check mark once it is here.
+    val k = out[10]
+    val mx = x + side
+    if (k < 1f) drawCircle(c.primary, 3 * u * (1 - k), Offset(mx, middle), inside)
+    if (k <= 0f) return
     val mark = Path().apply {
         if (out[11] > 0f) {
-            moveTo(x - 4.5f * u, y - 4.5f * u); lineTo(x + 4.5f * u, y + 4.5f * u)
-            moveTo(x + 4.5f * u, y - 4.5f * u); lineTo(x - 4.5f * u, y + 4.5f * u)
+            moveTo(mx - 4.5f * u, middle - 4.5f * u); lineTo(mx + 4.5f * u, middle + 4.5f * u)
+            moveTo(mx + 4.5f * u, middle - 4.5f * u); lineTo(mx - 4.5f * u, middle + 4.5f * u)
         } else {
-            moveTo(x - 6 * u, y); lineTo(x - 2 * u, y + 4 * u); lineTo(x + 6 * u, y - 5 * u)
+            moveTo(mx - 6 * u, middle + 0.5f * u); lineTo(mx - 2 * u, middle + 4.5f * u); lineTo(mx + 6 * u, middle - 4.5f * u)
         }
     }
-    val shown = Path()
-    android.graphics.PathMeasure(mark.asAndroidPath(), false).run {
-        getSegment(0f, length * k, shown.asAndroidPath(), true)
-    }
-    drawPath(shown, if (out[11] > 0f) c.destructive else c.foreground, open, Stroke(2 * u, cap = StrokeCap.Round, join = StrokeJoin.Round))
+    val drawn = Path()
+    android.graphics.PathMeasure(mark.asAndroidPath(), false).run { getSegment(0f, length * k, drawn.asAndroidPath(), true) }
+    val ink = if (out[11] > 0f) Color(0xFFF0607E) else Color(0xFFEEEFF1)
+    drawPath(drawn, ink, inside, Stroke(2 * u, cap = StrokeCap.Round, join = StrokeJoin.Round))
 }
