@@ -1,0 +1,829 @@
+/// A device in the BuddyClip mesh.
+///
+/// Every device runs the same node. It accepts connections on its own Tailscale address and
+/// keeps one open to every other paired device, so two phones work without a computer. Devices
+/// tell each other about the ones they know: pairing with one links you to all of them.
+///
+/// One thread, no locks. The host calls `Node.step` in a loop, reads what happened from
+/// `Node.take_events`, and wakes the loop from another thread through the poller's waker.
+namespace buddyclip.node
+
+const HELLO_TIMEOUT_MS: u64 = 8_000
+const PING_MS: u64 = 25_000
+/// Two missed pings and some slack.
+const SILENCE_MS: u64 = 65_000
+const MAX_BACKOFF_MS: u64 = 60_000
+/// Older clips go to history but never replace what is on the clipboard.
+const FRESH_MS: u64 = 30_000
+const MAX_HISTORY: u64 = 25
+const MAX_HISTORY_BYTES: u64 = 67_108_864
+const MAX_KNOWN: u64 = 64
+const LISTENER: u64 = 1
+
+pub bundle Host = { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.os.Libc }
+
+pub struct Config {
+    pub key: buddyclip.crypto.Key
+    pub device_id: str
+    pub device_name: str
+    pub platform: str
+    pub port: u16 = buddyclip.protocol.DEFAULT_PORT
+    /// `HOST:PORT` from a pairing code, dialled before we know who lives there.
+    pub seeds: Vec<str> = []
+    /// Devices learned in earlier runs.
+    pub known: Vec<buddyclip.protocol.Known> = []
+    pub cleared_ms: u64 = 0
+    /// Listen here instead of on this device's Tailscale address.
+    pub address: Option<str> = .None
+    /// Tests only: accept 127.0.0.1 as if it were a Tailscale address.
+    pub allow_loopback: bool = false
+}
+
+@derive(Eq, Show)
+pub struct Peer {
+    pub device_id: str
+    pub device_name: str
+    pub platform: str
+    /// Whether this device understands beams.
+    pub can_beam: bool
+}
+
+pub enum Event {
+    Listening(str)
+    /// Devices connected or left. Read `Node.peers`.
+    PeersChanged
+    /// A new device joined the group. Read `Node.known` and save it.
+    KnownChanged
+    /// `fresh` is true when it was copied just now or beamed here, so it belongs on the clipboard.
+    ClipArrived { clip: buddyclip.protocol.Clip, fresh: bool }
+    HistoryCleared(u64)
+    BeamSignal { from: str, signal: buddyclip.protocol.Beam }
+    /// Said once per device until something changes.
+    Unreachable(str)
+}
+
+@derive(Copy, Eq)
+priv enum Stage { Connecting, WaitReply, WaitHello, WaitIdentity, Open }
+
+priv struct Conn {
+    fd: i32
+    token: u64
+    stage: Stage
+    /// The address we called, or empty when they called us.
+    dialed: str
+    inbox: std.bytes.Bytes
+    outbox: std.bytes.Bytes
+    sent: u64 = 0
+    writing: bool = false
+    hello: Option<buddyclip.crypto.ClientHello> = .None
+    seal: buddyclip.crypto.Cipher
+    unseal: buddyclip.crypto.Cipher
+    peer: Peer
+    level: u8 = 1
+    opened_ms: u64
+    heard_ms: u64
+    pinged_ms: u64
+    dead: bool = false
+}
+
+priv struct Target {
+    address: str
+    device_id: str = ""
+    next_ms: u64 = 0
+    backoff_ms: u64 = 1_000
+    failed: bool = false
+    /// This address turned out to be us, or the device moved.
+    retired: bool = false
+}
+
+pub struct Node {
+    priv cfg: Config
+    priv poll: std.sys.Poller
+    priv listener: i32 = -1
+    priv listening_on: str = ""
+    priv conns: Vec<Conn> = []
+    priv targets: Vec<Target> = []
+    priv known: Vec<buddyclip.protocol.Known> = []
+    priv history: Vec<buddyclip.protocol.Clip> = []
+    priv seen: Vec<str> = []
+    priv cleared_ms: u64 = 0
+    /// Copied while nobody was connected, for 0.1.x computers that never ask for it.
+    priv unsent: Option<buddyclip.protocol.Clip> = .None
+    priv events: Vec<Event> = []
+    priv ready: Vec<std.sys.PollEvent> = []
+    priv next_token: u64 = 2
+    priv check_address_ms: u64 = 0
+}
+
+/// Whether `ip` belongs to Tailscale (100.64.0.0/10). Nothing else is ever dialled or accepted.
+pub fn is_tailnet(ip: std.sys.Ipv4Addr) -> bool { (ip.bits() >> 22) == 401 }
+
+/// This device's own Tailscale address, or none while Tailscale is off. Reads the network
+/// interfaces, so it needs no `tailscale` command and works on phones.
+pub fn tailnet_address() -> Option<std.sys.Ipv4Addr> needs { std.sys.Net } {
+    let all = std.sys.Net.local_addrs() ?? []
+    for ip in all {
+        if is_tailnet(ip) { return .Some(ip) }
+    }
+    .None
+}
+
+priv fn allowed(cfg: Config, addr: std.sys.SocketAddr) -> bool {
+    match addr.ip() {
+        .V4(ip) => is_tailnet(ip) || (cfg.allow_loopback && (ip.bits() >> 24) == 127)
+        .V6(_) => false
+    }
+}
+
+pub fn Node.open(move cfg: Config) -> Node needs { Host } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    let seeds = cfg.seeds.clone()
+    let known = cfg.known.clone()
+    let cleared_ms = cfg.cleared_ms
+    let n = Node { cfg: move cfg, poll: move poll, cleared_ms }
+    learn(mut n, known, "")
+    for s in seeds {
+        add_target(mut n, s, "")
+    }
+    n
+}
+
+/// Wakes `Node.step` from another thread.
+pub fn Node.waker(mut n: Node) -> std.sys.Waker fails { std.sys.IoError } {
+    n.poll.waker(std.sys.WAKE_TOKEN)?
+}
+
+pub fn Node.take_events(mut n: Node) -> Vec<Event> { std.mem.replace(mut n.events, []) }
+
+pub fn Node.known(n: Node) -> Vec<buddyclip.protocol.Known> { n.known.clone() }
+
+/// Newest first.
+pub fn Node.history(n: Node) -> [buddyclip.protocol.Clip] { n.history.view_of() }
+
+pub fn Node.listening_on(n: Node) -> str { n.listening_on.clone() }
+
+pub fn Node.peers(n: Node) -> Vec<Peer> {
+    let out: Vec<Peer> = []
+    for c in n.conns {
+        if c.stage != .Open || c.dead { continue }
+        let listed = false
+        for p in out {
+            if p.device_id == c.peer.device_id { listed = true }
+        }
+        if !listed { out.push(c.peer.clone()) }
+    }
+    out
+}
+
+/// Shares a clip with every device. False when it is already the newest one.
+pub fn Node.share(mut n: Node, clip: buddyclip.protocol.Clip) -> bool needs { Host } {
+    if !remember(mut n, clip) { return false }
+    if relay(mut n, clip, "", "") == 0 {
+        n.unsent = .Some(clip.clone())
+        n.reconnect()
+    }
+    true
+}
+
+/// Sends a live beam signal to one device. False when it isn't connected or is too old.
+pub fn Node.beam(mut n: Node, device_id: str, signal: buddyclip.protocol.Beam) -> bool needs { Host } {
+    send_to(mut n, device_id, buddyclip.protocol.Message.Beam(signal.clone()))
+}
+
+/// Finishes a beam: the receiver starts the arrival at once, then the payload follows.
+pub fn Node.beam_drop(mut n: Node, device_id: str, beam_id: str, move clip: buddyclip.protocol.Clip) -> bool needs { Host } {
+    if !n.beam(device_id, .Drop { beam_id: beam_id.clone() }) { return false }
+    clip.meta.beam_id = .Some(beam_id.clone())
+    send_to(mut n, device_id, .ClipPush(move clip))
+}
+
+pub fn Node.clear(mut n: Node, at_ms: u64) needs { Host } { forget_until(mut n, at_ms, "") }
+
+/// Tries every offline device again now, for example when the network came back.
+pub fn Node.reconnect(mut n: Node) {
+    for t in mut n.targets {
+        t.next_ms = 0
+        t.backoff_ms = 1_000
+        t.failed = false
+    }
+    n.check_address_ms = 0
+}
+
+pub fn Node.close(mut n: Node) needs { Host } {
+    for c in mut n.conns {
+        c.dead = true
+    }
+    sweep(mut n)
+    stop_listening(mut n)
+    let _ = try std.sys.Poll.close(mut n.poll)
+}
+
+/// Waits up to `timeout_ms` for something to happen and deals with it.
+pub fn Node.step(mut n: Node, timeout_ms: u64) needs { Host } fails { std.sys.IoError } {
+    let now = buddyclip.channel.now_ms()
+    keep_listening(mut n, now)
+    dial_due(mut n, now)
+    let ready = std.mem.replace(mut n.ready, [])
+    let _ = std.sys.Poll.wait(mut n.poll, mut ready, .Some(timeout_ms * 1_000_000))?
+    let after = buddyclip.channel.now_ms()
+    for e in ready {
+        if e.token == std.sys.WAKE_TOKEN { continue }
+        if e.token.raw == LISTENER {
+            accept_all(mut n, after)
+            continue
+        }
+        let at = index_of(n, e.token.raw)
+        let .Some(i) = at else { continue }
+        if e.writable { on_writable(mut n, i, after) }
+        if e.readable || e.hangup || e.error { on_readable(mut n, i, after) }
+    }
+    n.ready = move ready
+    watch_the_clock(mut n, after)
+    sweep(mut n)
+}
+
+// -- Connections --------------------------------------------------------------------------------
+
+priv fn index_of(n: Node, token: u64) -> Option<u64> {
+    for i in 0..n.conns.len() {
+        if n.conns[i].token == token { return .Some(i) }
+    }
+    .None
+}
+
+priv fn stop_listening(mut n: Node) needs { Host } {
+    if n.listener < 0 { return }
+    let _ = try std.sys.Poll.deregister(mut n.poll, n.listener)
+    let fd = std.os.from_raw(n.listener)
+    std.sys.Net.close_quiet(move fd)
+    n.listener = -1
+    n.listening_on = ""
+}
+
+/// Follows this device's Tailscale address as Tailscale goes on and off.
+priv fn keep_listening(mut n: Node, now: u64) needs { Host } {
+    if now < n.check_address_ms { return }
+    n.check_address_ms = now + 5_000
+    let host: str = match n.cfg.address {
+        .Some(a) => a.clone()
+        .None => match tailnet_address() {
+            .Some(ip) => ip.text()
+            .None => ""
+        }
+    }
+    let want = if host.is_empty() { "" } else { "$host:${n.cfg.port}" }
+    if want == n.listening_on { return }
+    stop_listening(mut n)
+    if want.is_empty() { return }
+    try {
+        let addr = std.sys.SocketAddr.parse(want)?
+        if !allowed(n.cfg, addr) { return }
+        let fd = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+        let raw = std.os.into_raw(move fd)
+        n.listener = raw
+        n.listening_on = want.clone()
+        let borrowed = std.os.from_raw(raw)
+        let on = try std.sys.Net.set_nonblocking(borrowed, true)
+        let _ = std.os.into_raw(move borrowed)
+        std.sys.Poll.register(mut n.poll, raw, std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+        if on.is_ok() { n.events.push(.Listening(want.clone())) }
+    } catch {
+        std.sys.IoError { .. } => stop_listening(mut n)
+        std.Malformed { .. } => {}
+    }
+}
+
+priv fn new_conn(mut n: Node, raw: i32, stage: Stage, dialed: str, now: u64) -> bool needs { Host } {
+    let token = n.next_token
+    n.next_token += 1
+    let interest = if stage == .Connecting { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+    if (try std.sys.Poll.register(mut n.poll, raw, std.sys.Token { raw: token }, interest)).is_err() {
+        let fd = std.os.from_raw(raw)
+        std.sys.Net.close_quiet(move fd)
+        return false
+    }
+    n.conns.push(Conn {
+        fd: raw,
+        token,
+        stage,
+        dialed: dialed.clone(),
+        inbox: std.bytes.Bytes.new(),
+        outbox: std.bytes.Bytes.new(),
+        writing: stage == .Connecting,
+        seal: buddyclip.crypto.Cipher.none(),
+        unseal: buddyclip.crypto.Cipher.none(),
+        peer: Peer { device_id: "", device_name: "", platform: "", can_beam: false },
+        opened_ms: now,
+        heard_ms: now,
+        pinged_ms: now,
+    })
+    true
+}
+
+priv fn accept_all(mut n: Node, now: u64) needs { Host } {
+    for _ in 0..16u64 {
+        let listener = std.os.from_raw(n.listener)
+        let got = try std.sys.Net.accept_nonblocking(listener)
+        let _ = std.os.into_raw(move listener)
+        match move got {
+            .Ok(fd) => {
+                // Linux delivers packets for the Tailscale address from any network card, so
+                // binding to it is not enough: check who is calling before reading a byte.
+                let caller = std.sys.Ipv4Addr.from_bits(std.os.peer_addr(fd) ?? 0)
+                if !allowed(n.cfg, std.sys.SocketAddr.v4(caller, 1)) {
+                    std.sys.Net.close_quiet(move fd)
+                    continue
+                }
+                let raw = std.os.into_raw(move fd)
+                let _ = new_conn(mut n, raw, .WaitHello, "", now)
+            }
+            .Err(_) => { return }
+        }
+    }
+}
+
+priv fn add_target(mut n: Node, address: str, device_id: str) {
+    for t in mut n.targets {
+        if t.address == address {
+            if t.device_id.is_empty() { t.device_id = device_id.clone() }
+            t.retired = false
+            return
+        }
+    }
+    n.targets.push(Target { address: address.clone(), device_id: device_id.clone() })
+}
+
+priv fn is_open(n: Node, device_id: str) -> bool {
+    for c in n.conns {
+        if c.stage == .Open && !c.dead && c.peer.device_id == device_id { return true }
+    }
+    false
+}
+
+priv fn is_dialing(n: Node, address: str) -> bool {
+    for c in n.conns {
+        if c.dialed == address && !c.dead { return true }
+    }
+    false
+}
+
+priv fn dial_due(mut n: Node, now: u64) needs { Host } {
+    for i in 0..n.targets.len() {
+        let address = n.targets[i].address.clone()
+        let id = n.targets[i].device_id.clone()
+        if n.targets[i].retired || now < n.targets[i].next_ms { continue }
+        if is_dialing(n, address) || (!id.is_empty() && is_open(n, id)) { continue }
+        let wait = n.targets[i].backoff_ms
+        n.targets[i].next_ms = now + wait
+        n.targets[i].backoff_ms = std.num.min(wait * 2, MAX_BACKOFF_MS)
+        if !dial(mut n, address, now) { dial_failed(mut n, address) }
+    }
+}
+
+priv fn dial(mut n: Node, address: str, now: u64) -> bool needs { Host } {
+    try {
+        let addr = std.sys.SocketAddr.parse(address)?
+        if !allowed(n.cfg, addr) { return false }
+        let raw = match move std.sys.Net.connect_start(addr)? {
+            .Connected { fd } => std.os.into_raw(move fd)
+            .InProgress { fd } => std.os.into_raw(move fd)
+        }
+        new_conn(mut n, raw, .Connecting, address, now)
+    } catch {
+        std.sys.IoError { .. } => false
+        std.Malformed { .. } => false
+    }
+}
+
+priv fn dial_failed(mut n: Node, address: str) {
+    for i in 0..n.targets.len() {
+        if n.targets[i].address == address && !n.targets[i].failed {
+            n.targets[i].failed = true
+            n.events.push(.Unreachable(address.clone()))
+        }
+    }
+}
+
+priv fn random64() -> Vec<u8> needs { std.sys.Random } { std.sys.Random.bytes(64) ?? [] }
+
+priv fn on_writable(mut n: Node, i: u64, now: u64) needs { Host } {
+    if n.conns[i].stage == .Connecting {
+        let fd = std.os.from_raw(n.conns[i].fd)
+        let ok = (try std.sys.Net.connect_finish(fd)).is_ok()
+        let _ = std.os.into_raw(move fd)
+        let random = random64()
+        if !ok || random.len() != 64 {
+            n.conns[i].dead = true
+            return
+        }
+        let hello = buddyclip.crypto.ClientHello.new(n.cfg.key, random, now)
+        n.conns[i].outbox.push_bytes(hello.bytes)
+        n.conns[i].hello = .Some(move hello)
+        n.conns[i].stage = .WaitReply
+    }
+    flush(mut n, i)
+}
+
+/// Writes what the socket will take, and asks to be told when it can take the rest.
+priv fn flush(mut n: Node, i: u64) needs { Host } {
+    if n.conns[i].dead || n.conns[i].stage == .Connecting { return }
+    let fd = std.os.from_raw(n.conns[i].fd)
+    while n.conns[i].sent < n.conns[i].outbox.len() {
+        let went = try std.sys.Net.send_from(fd, n.conns[i].outbox, n.conns[i].sent)
+        match went {
+            .Ok(k) => n.conns[i].sent += k
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { n.conns[i].dead = true }
+                break
+            }
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    let done = n.conns[i].sent == n.conns[i].outbox.len()
+    if done {
+        n.conns[i].outbox.clear()
+        n.conns[i].sent = 0
+    }
+    if n.conns[i].dead || n.conns[i].writing == !done { return }
+    n.conns[i].writing = !done
+    let read = std.sys.Interest.of(.Readable)
+    let interest = if done { read } else { read.with(.Writable) }
+    let token = std.sys.Token { raw: n.conns[i].token }
+    if (try std.sys.Poll.modify(mut n.poll, n.conns[i].fd, token, interest)).is_err() { n.conns[i].dead = true }
+}
+
+priv fn on_readable(mut n: Node, i: u64, now: u64) needs { Host } {
+    if n.conns[i].dead { return }
+    let fd = std.os.from_raw(n.conns[i].fd)
+    let ended = false
+    // Bounded, so one device sending a photo can't starve the others.
+    for _ in 0..16u64 {
+        let got = try std.sys.Net.recv_upto(fd, mut n.conns[i].inbox, 262_144)
+        match got {
+            .Ok(k) => {
+                if k == 0 {
+                    ended = true
+                    break
+                }
+                n.conns[i].heard_ms = now
+            }
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { ended = true }
+                break
+            }
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    read_inbox(mut n, i, now)
+    if ended { n.conns[i].dead = true }
+    flush(mut n, i)
+}
+
+priv fn read_inbox(mut n: Node, i: u64, now: u64) needs { Host } {
+    if n.conns[i].stage == .WaitHello {
+        if n.conns[i].inbox.len() < buddyclip.crypto.CLIENT_HELLO_LEN { return }
+        let random = random64()
+        if random.len() != 64 { n.conns[i].dead = true; return }
+        let hello = n.conns[i].inbox.view_range(0, buddyclip.crypto.CLIENT_HELLO_LEN)
+        match move (try buddyclip.crypto.accept(n.cfg.key, hello, random, now)) {
+            .Ok(got) => {
+                n.conns[i].inbox.consume(buddyclip.crypto.CLIENT_HELLO_LEN)
+                n.conns[i].outbox.push_bytes(got.reply)
+                secured(mut n, i, got.session)
+            }
+            .Err(_) => { n.conns[i].dead = true; return }
+        }
+    }
+    if n.conns[i].stage == .WaitReply {
+        if n.conns[i].inbox.len() < buddyclip.crypto.SERVER_HELLO_LEN { return }
+        let hello = std.mem.replace(mut n.conns[i].hello, .None)
+        let .Some(h) = hello else { n.conns[i].dead = true; return }
+        let reply = n.conns[i].inbox.view_range(0, buddyclip.crypto.SERVER_HELLO_LEN)
+        match move (try h.finish(n.cfg.key, reply)) {
+            .Ok(s) => {
+                n.conns[i].inbox.consume(buddyclip.crypto.SERVER_HELLO_LEN)
+                secured(mut n, i, s)
+            }
+            .Err(_) => { n.conns[i].dead = true; return }
+        }
+    }
+    let at: u64 = 0
+    while !n.conns[i].dead && n.conns[i].inbox.len() - at >= 4 {
+        let h = n.conns[i].inbox.view_range(at, at + 4)
+        let size = (h[0].to_u64() << 24) | (h[1].to_u64() << 16) | (h[2].to_u64() << 8) | h[3].to_u64()
+        if size < buddyclip.crypto.TAG_LEN || size > buddyclip.protocol.MAX_FRAME + buddyclip.crypto.TAG_LEN {
+            n.conns[i].dead = true
+            return
+        }
+        if n.conns[i].inbox.len() - at - 4 < size { break }
+        let plain = std.bytes.Bytes.new()
+        let ok = (try n.conns[i].unseal.open(n.conns[i].inbox.view_range(at + 4, at + 4 + size), mut plain)).is_ok()
+        at += 4 + size
+        if !ok { n.conns[i].dead = true; return }
+        match move (try buddyclip.protocol.Message.decode(plain)) {
+            .Ok(m) => on_message(mut n, i, move m, now)
+            .Err(_) => n.conns[i].dead = true
+        }
+    }
+    if at > 0 { n.conns[i].inbox.consume(at) }
+}
+
+/// The handshake worked, so introduce ourselves.
+priv fn secured(mut n: Node, i: u64, move s: buddyclip.crypto.Session) {
+    n.conns[i].seal = move s.send
+    n.conns[i].unseal = move s.recv
+    n.conns[i].stage = .WaitIdentity
+    let last: Option<str> = if n.history.is_empty() { .None } else { .Some(n.history[0].meta.id.clone()) }
+    enqueue(mut n.conns[i], .Identify(buddyclip.protocol.Identity {
+        device_id: n.cfg.device_id.clone(),
+        device_name: n.cfg.device_name.clone(),
+        platform: n.cfg.platform.clone(),
+        protocol_version: buddyclip.protocol.FEATURE_LEVEL,
+        last_seen_clip_id: move last,
+        listen: if n.listening_on.is_empty() { .None } else { .Some(n.listening_on.clone()) },
+    }))
+}
+
+/// Seals `m` into the outbox, unless this device is too old to understand it.
+priv fn enqueue(mut c: Conn, m: buddyclip.protocol.Message) {
+    if c.dead || m.level() > c.level { return }
+    let plain = std.bytes.Bytes.new()
+    if (try m.encode(mut plain)).is_err() { return }
+    if (try c.seal.seal(plain, mut c.outbox)).is_err() { c.dead = true }
+}
+
+priv fn watch_the_clock(mut n: Node, now: u64) needs { Host } {
+    for i in 0..n.conns.len() {
+        let open = n.conns[i].stage == .Open
+        let quiet = now - std.num.min(now, n.conns[i].heard_ms)
+        if !open && now - std.num.min(now, n.conns[i].opened_ms) > HELLO_TIMEOUT_MS { n.conns[i].dead = true }
+        if open && quiet > SILENCE_MS { n.conns[i].dead = true }
+        if open && !n.conns[i].dead && now >= n.conns[i].pinged_ms + PING_MS {
+            n.conns[i].pinged_ms = now
+            enqueue(mut n.conns[i], .Ping(now))
+            flush(mut n, i)
+        }
+    }
+}
+
+/// Closes finished connections. The only place a connection leaves the list.
+priv fn sweep(mut n: Node) needs { Host } {
+    let i: u64 = 0
+    let left = false
+    while i < n.conns.len() {
+        if !n.conns[i].dead {
+            i += 1
+            continue
+        }
+        let _ = try std.sys.Poll.deregister(mut n.poll, n.conns[i].fd)
+        let fd = std.os.from_raw(n.conns[i].fd)
+        std.sys.Net.close_quiet(move fd)
+        let was_open = n.conns[i].stage == .Open
+        let dialed = n.conns[i].dialed.clone()
+        let id = n.conns[i].peer.device_id.clone()
+        let _ = try n.conns.swap_remove(i)
+        if was_open {
+            left = true
+            for t in mut n.targets {
+                if t.device_id == id { t.next_ms = 0 }
+            }
+        } else if !dialed.is_empty() {
+            dial_failed(mut n, dialed)
+        }
+    }
+    if left { n.events.push(.PeersChanged) }
+}
+
+// -- Messages -----------------------------------------------------------------------------------
+
+/// Where to send for `device_id`. Two devices that dialled each other at the same moment have
+/// two connections for a while; use the one heard from last.
+priv fn route(n: Node, device_id: str) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..n.conns.len() {
+        if n.conns[i].stage != .Open || n.conns[i].dead || n.conns[i].peer.device_id != device_id { continue }
+        let better = match best {
+            .Some(b) => n.conns[i].heard_ms > n.conns[b].heard_ms
+            .None => true
+        }
+        if better { best = .Some(i) }
+    }
+    best
+}
+
+priv fn send_to(mut n: Node, device_id: str, m: buddyclip.protocol.Message) -> bool needs { Host } {
+    let .Some(i) = route(n, device_id) else { return false }
+    if n.conns[i].level < m.level() || n.conns[i].level < 2 { return false }
+    enqueue(mut n.conns[i], m)
+    flush(mut n, i)
+    !n.conns[i].dead
+}
+
+/// Passes a clip on, except to `from` and `origin`. Returns how many devices it went to.
+priv fn relay(mut n: Node, clip: buddyclip.protocol.Clip, from: str, origin: str) -> u64 needs { Host } {
+    let reached: u64 = 0
+    let peers = n.peers()
+    for p in peers {
+        if p.device_id == from || p.device_id == origin { continue }
+        let .Some(i) = route(n, p.device_id) else { continue }
+        // Passing on someone else's clip: offer it first, they probably have it already.
+        if !from.is_empty() && n.conns[i].level >= 2 {
+            enqueue(mut n.conns[i], .ClipOffer(clip.meta.id.clone()))
+        } else {
+            enqueue(mut n.conns[i], .ClipPush(clip.clone()))
+        }
+        flush(mut n, i)
+        reached += 1
+    }
+    reached
+}
+
+priv fn has_seen(n: Node, id: str) -> bool {
+    for s in n.seen {
+        if s == id { return true }
+    }
+    false
+}
+
+/// Adds a clip to history. False when we already have it, or it was cleared.
+priv fn remember(mut n: Node, clip: buddyclip.protocol.Clip) -> bool {
+    if clip.meta.created_at_ms <= n.cleared_ms || has_seen(n, clip.meta.id) { return false }
+    n.seen.push(clip.meta.id.clone())
+    if n.seen.len() > 256 { let _ = try n.seen.remove(0) }
+    if n.history.len() > 0 && n.history[0].meta.content_hash == clip.meta.content_hash { return false }
+    let _ = try n.history.insert(0, clip.clone())
+    let total: u64 = 0
+    let keep: u64 = 0
+    for c in n.history {
+        total += c.payload.len()
+        if keep > 0 && (keep >= MAX_HISTORY || total > MAX_HISTORY_BYTES) { break }
+        keep += 1
+    }
+    n.history.truncate(keep)
+    true
+}
+
+priv fn forget_until(mut n: Node, at_ms: u64, from: str) needs { Host } {
+    if at_ms <= n.cleared_ms { return } // already done, so clears can't echo around
+    n.cleared_ms = at_ms
+    n.history.retain { c => c.meta.created_at_ms > at_ms }
+    n.unsent = .None
+    for i in 0..n.conns.len() {
+        if n.conns[i].stage != .Open || n.conns[i].peer.device_id == from { continue }
+        enqueue(mut n.conns[i], .HistoryClear(at_ms))
+        flush(mut n, i)
+    }
+    if !from.is_empty() { n.events.push(.HistoryCleared(at_ms)) }
+}
+
+/// Learns about devices, starts dialling new ones and passes the news on.
+priv fn learn(mut n: Node, entries: Vec<buddyclip.protocol.Known>, from: str) needs { Host } {
+    let news: Vec<buddyclip.protocol.Known> = []
+    for e in entries {
+        if e.device_id == n.cfg.device_id || e.device_id.is_empty() || e.port == 0 { continue }
+        let addr = std.sys.SocketAddr.parse_ip(e.host, e.port) ?? std.sys.SocketAddr.unspecified(0)
+        if !allowed(n.cfg, addr) { continue }
+        let at: Option<u64> = .None
+        for i in 0..n.known.len() {
+            if n.known[i].device_id == e.device_id { at = .Some(i) }
+        }
+        match at {
+            .Some(i) => {
+                // Only the device itself may say it moved.
+                if n.known[i] == e || e.device_id != from { continue }
+                let old = "${n.known[i].host}:${n.known[i].port}"
+                for t in mut n.targets {
+                    if t.address == old && old != "${e.host}:${e.port}" { t.retired = true }
+                }
+                n.known[i] = e.clone()
+            }
+            .None => {
+                if n.known.len() >= MAX_KNOWN { continue }
+                n.known.push(e.clone())
+            }
+        }
+        add_target(mut n, "${e.host}:${e.port}", e.device_id)
+        news.push(e.clone())
+    }
+    if news.is_empty() { return }
+    n.events.push(.KnownChanged)
+    for i in 0..n.conns.len() {
+        if n.conns[i].stage != .Open || n.conns[i].peer.device_id == from { continue }
+        enqueue(mut n.conns[i], .Roster(news.clone()))
+        flush(mut n, i)
+    }
+}
+
+priv fn sync_request(n: Node) -> buddyclip.protocol.Message {
+    let ids: Vec<str> = []
+    for c in n.history {
+        ids.push(c.meta.id.clone())
+    }
+    .SyncRequest(buddyclip.protocol.Sync { known_clip_ids: move ids, limit: 10, since_ms: n.cleared_ms })
+}
+
+priv fn introduced(mut n: Node, i: u64, id: buddyclip.protocol.Identity) needs { Host } {
+    let dialed = n.conns[i].dialed.clone()
+    if id.device_id == n.cfg.device_id {
+        for t in mut n.targets {
+            if t.address == dialed { t.retired = true }
+        }
+        n.conns[i].dead = true
+        return
+    }
+    let level = id.protocol_version
+    n.conns[i].stage = .Open
+    n.conns[i].level = level
+    n.conns[i].peer = Peer {
+        device_id: id.device_id.clone(),
+        device_name: id.device_name.clone(),
+        platform: id.platform.clone(),
+        can_beam: level >= 2,
+    }
+    for t in mut n.targets {
+        if t.address == dialed {
+            t.device_id = id.device_id.clone()
+            t.backoff_ms = 1_000
+            t.failed = false
+        }
+    }
+    n.events.push(.PeersChanged)
+
+    let we_called = !dialed.is_empty()
+    if n.cleared_ms > 0 { enqueue(mut n.conns[i], .HistoryClear(n.cleared_ms)) }
+    enqueue(mut n.conns[i], .Roster(n.known.clone()))
+    if level >= 2 || we_called { enqueue(mut n.conns[i], sync_request(n)) }
+    if level < 2 {
+        let waiting = std.mem.replace(mut n.unsent, .None)
+        if waiting is .Some(clip) { enqueue(mut n.conns[i], .ClipPush(clip.clone())) }
+    }
+
+    // A device that accepts connections is worth remembering and telling the others about.
+    // 0.1.x computers don't say where they listen, but we just called one there.
+    let at: str = match id.listen {
+        .Some(a) => a.clone()
+        .None => dialed.clone()
+    }
+    let addr = std.sys.SocketAddr.parse(at) ?? std.sys.SocketAddr.unspecified(0)
+    if addr.port() != 0 {
+        let entry = buddyclip.protocol.Known {
+            device_id: id.device_id.clone(),
+            device_name: id.device_name.clone(),
+            platform: id.platform.clone(),
+            host: addr.ip().text(),
+            port: addr.port(),
+        }
+        learn(mut n, [move entry], id.device_id)
+    }
+}
+
+priv fn on_message(mut n: Node, i: u64, move m: buddyclip.protocol.Message, now: u64) needs { Host } {
+    if n.conns[i].stage == .WaitIdentity {
+        match m {
+            .Identify(id) => introduced(mut n, i, id)
+            _ => n.conns[i].dead = true
+        }
+        return
+    }
+    let from = n.conns[i].peer.device_id.clone()
+    match move m {
+        .ClipPush(clip) => {
+            enqueue(mut n.conns[i], .ClipAck(clip.meta.id.clone()))
+            if clip.meta.origin_device_id == n.cfg.device_id { return }
+            let is_new = remember(mut n, clip)
+            if clip.meta.beam_id.is_some() {
+                n.events.push(.ClipArrived { clip: move clip, fresh: true })
+            } else if is_new {
+                let _ = relay(mut n, clip, from, clip.meta.origin_device_id)
+                let fresh = clip.meta.created_at_ms + FRESH_MS > now
+                n.events.push(.ClipArrived { clip: move clip, fresh })
+            }
+        }
+        .ClipOffer(id) => {
+            if !has_seen(n, id) { enqueue(mut n.conns[i], .ClipWant(id.clone())) }
+        }
+        .ClipWant(id) => {
+            for c in n.history {
+                if c.meta.id == id && c.meta.beam_id.is_none() { enqueue(mut n.conns[i], .ClipPush(c.clone())) }
+            }
+        }
+        .SyncRequest(s) => {
+            let limit = std.num.clamp(s.limit, 1, MAX_HISTORY)
+            let send: Vec<buddyclip.protocol.Clip> = []
+            for c in n.history {
+                // Beams were meant for one device. They are not shared history.
+                if c.meta.beam_id.is_some() || c.meta.created_at_ms <= s.since_ms { continue }
+                if c.meta.origin_device_id == from || s.known_clip_ids.contains(c.meta.id) { continue }
+                if send.len() < limit { send.push(c.clone()) }
+            }
+            // Oldest first, so the newest ends up on top.
+            while (try send.pop()).ok() is .Some(c) { enqueue(mut n.conns[i], .ClipPush(c.clone())) }
+        }
+        // A clear dated in the future would swallow clips nobody has copied yet.
+        .HistoryClear(at) => forget_until(mut n, std.num.min(at, now), from)
+        .Roster(entries) => learn(mut n, entries, from)
+        .Beam(signal) => n.events.push(.BeamSignal { from: move from, signal: signal.clamped() })
+        .Ping(ms) => enqueue(mut n.conns[i], .Pong(ms))
+        .Pong(_) | .ClipAck(_) | .Identify(_) | .Failed(_) | .Unknown(_) => {}
+    }
+}

@@ -1,0 +1,77 @@
+/// Handshake and framing over a TCP socket.
+namespace buddyclip.channel
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The other side hung up.
+    Closed
+    Network
+    Crypto(buddyclip.crypto.Error)
+    Protocol(buddyclip.protocol.Error)
+}
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+}
+
+/// Appends exactly `n` bytes to `into`.
+priv fn read_exact(fd: std.os.Fd, n: u64, mut into: std.bytes.Bytes) needs { std.sys.Net } fails { Error } {
+    let left = n
+    while left > 0 {
+        let got = try { std.sys.Net.recv_upto(fd, mut into, left)? } catch { _ => { fail .Network } }
+        if got == 0 { fail .Closed }
+        left -= got
+    }
+}
+
+priv fn write(fd: std.os.Fd, bytes: [u8]) needs { std.sys.Net } fails { Error } {
+    try { std.sys.Net.send(fd, bytes)? } catch { _ => { fail .Network } }
+}
+
+priv fn fresh_random() -> Vec<u8> needs { std.sys.Random } fails { Error } {
+    try { std.sys.Random.bytes(64)? } catch { _ => { fail .Network } }
+}
+
+/// Opens the channel on a connection we made.
+pub fn call(fd: std.os.Fd, key: buddyclip.crypto.Key) -> buddyclip.crypto.Session
+    needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { Error } {
+    let hello = buddyclip.crypto.ClientHello.new(key, fresh_random()?, now_ms())
+    write(fd, hello.bytes)?
+    let reply = std.bytes.Bytes.new()
+    read_exact(fd, buddyclip.crypto.SERVER_HELLO_LEN, mut reply)?
+    try { hello.finish(key, reply)? } catch { e => { fail .Crypto(e) } }
+}
+
+/// Opens the channel on a connection someone made to us.
+pub fn answer(fd: std.os.Fd, key: buddyclip.crypto.Key) -> buddyclip.crypto.Session
+    needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { Error } {
+    let hello = std.bytes.Bytes.new()
+    read_exact(fd, buddyclip.crypto.CLIENT_HELLO_LEN, mut hello)?
+    let random = fresh_random()?
+    let got = try { buddyclip.crypto.accept(key, hello, random, now_ms())? } catch { e => { fail .Crypto(e) } }
+    write(fd, got.reply)?
+    got.session
+}
+
+pub fn send(fd: std.os.Fd, mut c: buddyclip.crypto.Cipher, m: buddyclip.protocol.Message) needs { std.sys.Net } fails { Error } {
+    let plain = std.bytes.Bytes.new()
+    try { m.encode(mut plain)? } catch { e => { fail .Protocol(e) } }
+    let wire = std.bytes.Bytes.with_capacity(plain.len() + 20)
+    try { c.seal(plain, mut wire)? } catch { e => { fail .Crypto(e) } }
+    write(fd, wire)?
+}
+
+pub fn receive(fd: std.os.Fd, mut c: buddyclip.crypto.Cipher) -> buddyclip.protocol.Message needs { std.sys.Net } fails { Error } {
+    let head = std.bytes.Bytes.new()
+    read_exact(fd, 4, mut head)?
+    let h = head.view_of()
+    let n = (h[0].to_u64() << 24) | (h[1].to_u64() << 16) | (h[2].to_u64() << 8) | h[3].to_u64()
+    if n < buddyclip.crypto.TAG_LEN || n > buddyclip.protocol.MAX_FRAME + buddyclip.crypto.TAG_LEN {
+        fail .Protocol(.TooLarge)
+    }
+    let sealed = std.bytes.Bytes.new()
+    read_exact(fd, n, mut sealed)?
+    let plain = std.bytes.Bytes.new()
+    try { c.open(sealed, mut plain)? } catch { e => { fail .Crypto(e) } }
+    try { buddyclip.protocol.Message.decode(plain)? } catch { e => { fail .Protocol(e) } }
+}

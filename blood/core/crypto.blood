@@ -1,0 +1,311 @@
+/// The encrypted channel between two paired devices.
+///
+/// Byte for byte the same protocol as BuddyClip 0.1.x, so old and new versions can talk:
+/// an X25519 exchange authenticated with the shared 256-bit key (BLAKE3 tags), then
+/// XChaCha20-Poly1305 frames with a counter in the nonce and in the authenticated header.
+namespace buddyclip.crypto
+
+const MAGIC: [u8; 4] = b"BCLP"
+/// Authenticated by both sides. Changing it locks out every older install.
+const VERSION: u8 = 1
+pub const CLIENT_HELLO_LEN: u64 = 109
+pub const SERVER_HELLO_LEN: u64 = 101
+const MAX_CLOCK_SKEW_MS: u64 = 300_000
+const DIR_CLIENT: u8 = 1
+const DIR_SERVER: u8 = 2
+pub const TAG_LEN: u64 = 16
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// Not a BuddyClip device, or one from the future.
+    BadHello
+    /// The other device's clock is more than five minutes off.
+    ClockSkew
+    /// Paired with a different key, or someone changed the bytes on the way.
+    WrongKey
+    BadKeyText
+    PassphraseTooShort
+    /// The connection sent 2^64 frames. It has to be opened again.
+    Exhausted
+}
+
+/// The 256-bit key all paired devices share.
+@derive(Copy)
+pub struct Key {
+    pub bytes: [u8; 32]
+}
+
+priv fn copy_into(src: [u8], mut dst: [u8], at: u64) {
+    for i in 0..src.len {
+        dst[at + i] = src[i]
+    }
+}
+
+priv fn take32(src: [u8], at: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32u64 {
+        out[i] = src[at + i]
+    }
+    out
+}
+
+priv fn put_u64_be(v: u64, mut dst: [u8], at: u64) {
+    for i in 0..8u64 {
+        dst[at + i] = (v >> (56 - 8 * i)).to_u8()
+    }
+}
+
+priv fn get_u64_be(src: [u8], at: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..8u64 {
+        v = (v << 8) | src[at + i].to_u64()
+    }
+    v
+}
+
+pub fn Key.generate() -> Key needs { std.sys.Random } fails { std.os.Errno } {
+    let random = std.sys.Random.bytes(32)?
+    Key { bytes: take32(random, 0) }
+}
+
+/// Reads the form used in pairing codes: base64url without padding.
+pub fn Key.parse(text: str) -> Key fails { Error } {
+    let raw = try { std.enc.base64_decode_vec(text.trim(), .UrlNoPad)? } catch {
+        std.Malformed { .. } => { fail .BadKeyText }
+    }
+    if raw.len() != 32 { fail .BadKeyText }
+    Key { bytes: take32(raw, 0) }
+}
+
+pub fn Key.text(k: Key) -> str { std.enc.base64_str(k.bytes, .UrlNoPad) }
+
+/// The same passphrase gives the same key on every device.
+pub fn Key.from_passphrase(text: str) -> Key fails { Error } {
+    if text.len() < 8 { fail .PassphraseTooShort }
+    let out: [u8; 32] = [0; 32]
+    try {
+        std.crypto.argon2id_into(text, b"buddyclip-v1-tailnet-e2ee-salt", 65_536, 3, 1, mut out)?
+    } catch {
+        _ => { fail .BadKeyText }
+    }
+    Key { bytes: out }
+}
+
+/// Eight characters to compare by eye on two devices, like `1A2B-3C4D`.
+pub fn Key.fingerprint(k: Key) -> str {
+    let h = std.hash.Blake3.new()
+    h.update(b"buddyclip-v1-fingerprint:")
+    h.update(k.bytes)
+    let d = h.finish()
+    let out: str = ""
+    for i in 0..4u64 {
+        if i == 2 { out.push("-") }
+        let hi = std.enc.hex_digit_upper(d[i].to_u64() >> 4)
+        let lo = std.enc.hex_digit_upper(d[i].to_u64() & 15)
+        out.push(std.text.from_utf8_slice([hi, lo]) ?? "")
+    }
+    out
+}
+
+// -- XChaCha20-Poly1305 -------------------------------------------------------------------------
+
+priv fn le32(src: [u8], at: u64) -> u32 {
+    src[at].to_u32() | (src[at + 1].to_u32() << 8) | (src[at + 2].to_u32() << 16) | (src[at + 3].to_u32() << 24)
+}
+
+/// HChaCha20 (draft-irtf-cfrg-xchacha): the ChaCha20 rounds without the final addition.
+///
+/// `std.crypto` only offers the whole block function, which ends by adding the starting state.
+/// All of that state is known here, so subtracting it gives the words HChaCha20 needs without
+/// a second copy of the cipher in this repository.
+@overflow(wrap)
+pub fn hchacha20(key: [u8; 32], nonce: [u8; 16]) -> [u8; 32] {
+    let constants: [u8; 16] = b"expand 32-byte k"
+    let tail: [u8; 12] = [0; 12]
+    for i in 0..12u64 {
+        tail[i] = nonce[4 + i]
+    }
+    let block: [u8; 64] = [0; 64]
+    std.crypto.chacha20_block(key, le32(nonce, 0), tail, mut block)
+    let out: [u8; 32] = [0; 32]
+    for w in 0..4u64 {
+        let first = le32(block, 4 * w) - le32(constants, 4 * w)
+        let last = le32(block, 48 + 4 * w) - le32(nonce, 4 * w)
+        for b in 0..4u64 {
+            out[4 * w + b] = (first >> (8 * b).to_u32()).to_u8()
+            out[16 + 4 * w + b] = (last >> (8 * b).to_u32()).to_u8()
+        }
+    }
+    std.mem.volatile_zero(mut block)
+    out
+}
+
+/// One direction of an open connection.
+///
+/// The first 16 nonce bytes are fixed for the connection, so the XChaCha20 subkey is too.
+/// Not `Copy` on purpose: two copies would both use the same counter, and with it the same nonce.
+pub struct Cipher {
+    priv subkey: [u8; 32]
+    priv direction: u8
+    priv seq: u64 = 0
+}
+
+/// A placeholder until the handshake is done.
+pub fn Cipher.none() -> Cipher { Cipher { subkey: [0; 32], direction: 0 } }
+
+priv fn Cipher.nonce(c: Cipher) -> [u8; 12] {
+    let n: [u8; 12] = [0; 12]
+    put_u64_be(c.seq, mut n, 4)
+    n
+}
+
+priv fn Cipher.header(c: Cipher, sealed_len: u64) -> [u8; 14] {
+    let h: [u8; 14] = [0; 14]
+    h[0] = VERSION
+    h[1] = c.direction
+    put_u64_be(c.seq, mut h, 2)
+    for i in 0..4u64 {
+        h[10 + i] = (sealed_len >> (24 - 8 * i)).to_u8()
+    }
+    h
+}
+
+/// Encrypts one frame onto the end of `out`: a 4-byte length, the ciphertext, a 16-byte tag.
+pub fn Cipher.seal(mut c: Cipher, plain: [u8], mut out: std.bytes.Bytes) fails { Error } {
+    if c.seq == std.u64.MAX { fail .Exhausted }
+    let sealed_len = plain.len + TAG_LEN
+    out.push_u32_be(sealed_len.to_u32())
+    try {
+        std.crypto.chacha20_poly1305_seal(c.subkey, c.nonce(), c.header(sealed_len), plain, mut out)?
+    } catch {
+        _ => { fail .Exhausted }
+    }
+    c.seq += 1
+}
+
+/// Decrypts one frame body (without its length) onto the end of `out`.
+pub fn Cipher.open(mut c: Cipher, sealed: [u8], mut out: std.bytes.Bytes) fails { Error } {
+    if c.seq == std.u64.MAX { fail .Exhausted }
+    try {
+        std.crypto.chacha20_poly1305_open(c.subkey, c.nonce(), c.header(sealed.len), sealed, mut out)?
+    } catch {
+        _ => { fail .WrongKey }
+    }
+    c.seq += 1
+}
+
+// -- Handshake ----------------------------------------------------------------------------------
+
+/// Both directions of a finished handshake.
+pub struct Session {
+    pub send: Cipher
+    pub recv: Cipher
+}
+
+/// What the caller keeps between sending its hello and reading the answer.
+pub struct ClientHello {
+    pub bytes: [u8; 109]
+    priv secret: [u8; 32]
+}
+
+/// Our answer to a caller, and the session it opens.
+pub struct Accepted {
+    pub reply: [u8; 101]
+    pub session: Session
+}
+
+priv fn client_tag(key: Key, hello: [u8]) -> [u8; 32] {
+    let h = std.hash.Blake3.keyed(key.bytes)
+    h.update(b"buddyclip-v1-client-hello")
+    h.update(hello[4..77]) // version, public key, nonce, time
+    h.finish()
+}
+
+priv fn transcript(client_hello: [u8], server_pk_and_nonce: [u8]) -> [u8; 32] {
+    let h = std.hash.Blake3.new()
+    h.update(b"buddyclip-v1-transcript")
+    h.update(client_hello)
+    h.update(server_pk_and_nonce)
+    h.finish()
+}
+
+priv fn server_tag(key: Key, transcript: [u8; 32]) -> [u8; 32] {
+    let h = std.hash.Blake3.keyed(key.bytes)
+    h.update(b"buddyclip-v1-server-hello")
+    h.update(transcript)
+    h.finish()
+}
+
+priv fn cipher_for(ikm: [u8; 32], key_label: str, nonce_label: str, direction: u8) -> Cipher {
+    let full = std.hash.blake3_derive_key(nonce_label, ikm)
+    let base: [u8; 16] = [0; 16]
+    for i in 0..16u64 {
+        base[i] = full[i]
+    }
+    Cipher { subkey: hchacha20(std.hash.blake3_derive_key(key_label, ikm), base), direction }
+}
+
+priv fn open_session(key: Key, shared: [u8; 32], transcript: [u8; 32], is_client: bool) -> Session {
+    let h = std.hash.Blake3.keyed(key.bytes)
+    h.update(b"buddyclip-v1-session-ikm")
+    h.update(shared)
+    h.update(transcript)
+    let ikm = h.finish()
+    let from_client = cipher_for(ikm, "buddyclip-v1-c2s-xchacha20-key", "buddyclip-v1-c2s-nonce-base", DIR_CLIENT)
+    let from_server = cipher_for(ikm, "buddyclip-v1-s2c-xchacha20-key", "buddyclip-v1-s2c-nonce-base", DIR_SERVER)
+    std.mem.volatile_zero(mut ikm)
+    if is_client {
+        Session { send: move from_client, recv: move from_server }
+    } else {
+        Session { send: move from_server, recv: move from_client }
+    }
+}
+
+/// Starts a call. `random` is 64 fresh random bytes, `now_ms` the wall clock.
+pub fn ClientHello.new(key: Key, random: [u8], now_ms: u64) -> ClientHello requires random.len == 64 {
+    let secret = take32(random, 0)
+    let b: [u8; 109] = [0; 109]
+    copy_into(MAGIC, mut b, 0)
+    b[4] = VERSION
+    copy_into(std.crypto.x25519_public(secret), mut b, 5)
+    copy_into(random[32..64], mut b, 37)
+    put_u64_be(now_ms, mut b, 69)
+    copy_into(client_tag(key, b), mut b, 77)
+    ClientHello { bytes: b, secret }
+}
+
+/// Finishes a call with the other device's answer.
+pub fn ClientHello.finish(move h: ClientHello, key: Key, reply: [u8]) -> Session fails { Error } {
+    if reply.len != SERVER_HELLO_LEN { fail .BadHello }
+    if !std.slice.eq(reply[0..4], MAGIC) || reply[4] != VERSION { fail .BadHello }
+    let t = transcript(h.bytes, reply[5..69])
+    if !std.crypto.ct_eq(server_tag(key, t), reply[69..101]) { fail .WrongKey }
+    let shared = try { std.crypto.x25519_shared(h.secret, take32(reply, 5))? } catch {
+        _ => { fail .BadHello }
+    }
+    open_session(key, shared, t, true)
+}
+
+/// Answers a call. `random` is 64 fresh random bytes, `now_ms` the wall clock.
+pub fn accept(key: Key, hello: [u8], random: [u8], now_ms: u64) -> Accepted fails { Error } requires random.len == 64 {
+    if hello.len != CLIENT_HELLO_LEN { fail .BadHello }
+    if !std.slice.eq(hello[0..4], MAGIC) || hello[4] != VERSION { fail .BadHello }
+    // The tag comes first: only a paired device learns whether its clock was the problem.
+    if !std.crypto.ct_eq(client_tag(key, hello), hello[77..109]) { fail .WrongKey }
+    let sent = get_u64_be(hello, 69)
+    let skew = if sent > now_ms { sent - now_ms } else { now_ms - sent }
+    if skew > MAX_CLOCK_SKEW_MS { fail .ClockSkew }
+
+    let secret = take32(random, 0)
+    let r: [u8; 101] = [0; 101]
+    copy_into(MAGIC, mut r, 0)
+    r[4] = VERSION
+    copy_into(std.crypto.x25519_public(secret), mut r, 5)
+    copy_into(random[32..64], mut r, 37)
+    let t = transcript(hello, r[5..69])
+    copy_into(server_tag(key, t), mut r, 69)
+    let shared = try { std.crypto.x25519_shared(secret, take32(hello, 5))? } catch {
+        _ => { fail .BadHello }
+    }
+    Accepted { reply: r, session: open_session(key, shared, t, false) }
+}

@@ -1,0 +1,56 @@
+namespace buddyclip
+
+priv fn say(line: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("$line\n")
+}
+
+/// `buddyclip call ADDRESS PAIRING_KEY [TEXT]`: connect once, send TEXT, print what arrives.
+priv fn call(address: str, key_text: str, text: str) -> u8
+    needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio }
+    fails { buddyclip.channel.Error, buddyclip.crypto.Error, buddyclip.protocol.Error, std.Malformed, std.sys.IoError } {
+    let key = buddyclip.crypto.Key.parse(key_text)?
+    let addr = std.sys.SocketAddr.parse(address)?
+    let fd = std.sys.Net.connect(addr, .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let s = buddyclip.channel.call(fd, key)?
+    buddyclip.channel.send(fd, mut s.send, .Identify(buddyclip.protocol.Identity {
+        device_id: "blood-probe",
+        device_name: "Blood",
+        platform: "linux",
+        protocol_version: buddyclip.protocol.FEATURE_LEVEL,
+    }))?
+    buddyclip.channel.send(fd, mut s.send, .SyncRequest(buddyclip.protocol.Sync { known_clip_ids: [], limit: 10 }))?
+    if !text.is_empty() {
+        let now = buddyclip.channel.now_ms()
+        let clip = buddyclip.protocol.Clip.new("blood-$now", now, "blood-probe", "Blood", buddyclip.protocol.TEXT, std.bytes.of_str(text))?
+        buddyclip.channel.send(fd, mut s.send, .ClipPush(move clip))?
+    }
+    buddyclip.channel.send(fd, mut s.send, .Ping(1))?
+    loop {
+        match buddyclip.channel.receive(fd, mut s.recv)? {
+            .Identify(id) => say("connected to ${id.device_name} (${id.platform}, level ${id.protocol_version})")
+            .ClipPush(clip) => {
+                let shown = if clip.is_text() { std.text.from_utf8_lossy(clip.payload) } else { clip.meta.mime_type.clone() }
+                say("clip from ${clip.meta.origin_device_name}: $shown (${clip.payload.len()} bytes)")
+            }
+            .ClipAck(id) => say("they have $id")
+            .Pong(_) => { return 0 }
+            _ => {}
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    if args.len() < 3 || args[0] != "call" {
+        std.sys.Stdio.eprintln("usage: buddyclip call ADDRESS PAIRING_KEY [TEXT]")
+        return 2
+    }
+    let text = if args.len() > 3 { args[3].clone() } else { "" }
+    try { call(args[1], args[2], text)? } catch {
+        _ => {
+            std.sys.Stdio.eprintln("buddyclip: could not talk to ${args[1]}. Is it running and paired with the same key?")
+            1
+        }
+    }
+}

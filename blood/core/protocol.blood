@@ -1,0 +1,303 @@
+/// What paired devices say to each other once the channel is open.
+///
+/// Every message is one tag byte followed by JSON, eight raw bytes, or a clip. Tags up to 0x08
+/// are BuddyClip 0.1.x. Those versions hang up on a tag they don't know, so newer messages
+/// only go to devices that announce feature level 2.
+namespace buddyclip.protocol
+
+pub const FEATURE_LEVEL: u8 = 2
+pub const DEFAULT_PORT: u16 = 9455
+/// 16 MiB, enough for a phone photo or a full-screen PNG.
+pub const MAX_PAYLOAD: u64 = 16_777_216
+pub const MAX_FRAME: u64 = 16_842_752
+
+pub const TEXT: str = "text/plain;charset=utf-8"
+
+const T_IDENTIFY: u8 = 0x01
+const T_CLIP: u8 = 0x02
+const T_CLIP_ACK: u8 = 0x03
+const T_SYNC: u8 = 0x04
+const T_PING: u8 = 0x05
+const T_PONG: u8 = 0x06
+const T_ERROR: u8 = 0x07
+const T_CLEAR: u8 = 0x08
+const T_ROSTER: u8 = 0x10
+const T_OFFER: u8 = 0x11
+const T_WANT: u8 = 0x12
+const T_BEAM: u8 = 0x13
+
+@derive(std.Json, Eq, Show)
+pub struct Identity {
+    pub device_id: str
+    pub device_name: str
+    pub platform: str
+    pub protocol_version: u8
+    pub last_seen_clip_id: Option<str> = .None
+    /// `HOST:PORT` this device accepts connections on, if it does.
+    @std.Json(omit_empty) pub listen: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Known {
+    pub device_id: str
+    pub device_name: str
+    pub platform: str
+    pub host: str
+    pub port: u16
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Sync {
+    pub known_clip_ids: Vec<str>
+    pub limit: u64
+    pub since_ms: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Meta {
+    pub id: str
+    pub created_at_ms: u64
+    pub origin_device_id: str
+    pub origin_device_name: str
+    pub mime_type: str
+    pub content_hash: str
+    pub byte_len: u64
+    /// Set for files. The receiver saves these to Downloads.
+    @std.Json(omit_empty) pub file_name: Option<str> = .None
+    /// Set when the clip was beamed to one device instead of copied for all of them.
+    @std.Json(omit_empty) pub beam_id: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct Clip {
+    pub meta: Meta
+    pub payload: Vec<u8>
+}
+
+@derive(std.Json, Copy, Eq, Show)
+@std.Json(rename_all: "snake_case")
+pub enum Edge { Left, Right, Top, Bottom }
+
+/// Live signals while something is dragged from one screen to another.
+@derive(std.Json, Eq, Show)
+@std.Json(tag: "t", rename_all: "snake_case")
+pub enum Beam {
+    Hover {
+        beam_id: str
+        /// Edge of the receiving screen the item comes in through.
+        edge: Edge
+        along: f64
+        progress: f64
+        @std.Json(omit_empty) thumb_b64: Option<str>
+    }
+    Cancel { beam_id: str }
+    Drop { beam_id: str }
+    Landed { beam_id: str, ok: bool, message: str = "" }
+    Near { level: f64 }
+}
+
+priv fn unit(x: f64) -> f64 { if x.is_nan() { 0.0 } else { std.num.clamp(x, 0.0, 1.0) } }
+
+/// Keeps numbers in range and drops a huge thumbnail, so a faulty device can't break the screen.
+pub fn Beam.clamped(b: Beam) -> Beam {
+    match b {
+        .Hover { beam_id, edge, along, progress, thumb_b64 } => {
+            let thumb: Option<str> = match thumb_b64 {
+                .Some(t) => if t.len() > 350_000 { .None } else { .Some(t.clone()) }
+                .None => .None
+            }
+            .Hover { beam_id: beam_id.clone(), edge, along: unit(along), progress: unit(progress), thumb_b64: move thumb }
+        }
+        .Near { level } => .Near { level: unit(level) }
+        _ => b.clone()
+    }
+}
+
+@derive(std.Json) priv struct ClipRef { clip_id: str }
+@derive(std.Json) priv struct ErrorBody { message: str }
+
+@derive(Eq, Show)
+pub enum Message {
+    Identify(Identity)
+    ClipPush(Clip)
+    ClipAck(str)
+    SyncRequest(Sync)
+    Ping(u64)
+    Pong(u64)
+    Failed(str)
+    HistoryClear(u64)
+    Roster(Vec<Known>)
+    /// "I have this clip, do you want it?" Keeps relays from sending payloads twice.
+    ClipOffer(str)
+    ClipWant(str)
+    Beam(Beam)
+    /// From a newer version. Ignored.
+    Unknown(u8)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Empty
+    Truncated
+    BadJson
+    /// The payload is not what its description says.
+    BadClip
+    TooLarge
+}
+
+/// The lowest feature level that understands `m`.
+pub fn Message.level(m: Message) -> u8 {
+    match m {
+        .Roster(_) | .ClipOffer(_) | .ClipWant(_) | .Beam(_) | .Unknown(_) => 2
+        _ => 1
+    }
+}
+
+pub fn content_hash(mime: str, payload: [u8]) -> str {
+    let h = std.hash.Blake3.new()
+    h.update(b"buddyclip-v1-content:")
+    h.update(mime)
+    h.update(b"\x00")
+    h.update(payload)
+    let d = h.finish()
+    let out: str = ""
+    for b in d {
+        let pair: [u8; 2] = [std.enc.hex_digit_lower(b.to_u64() >> 4), std.enc.hex_digit_lower(b.to_u64() & 15)]
+        out.push(std.text.from_utf8_slice(pair) ?? "")
+    }
+    out
+}
+
+/// Different apps name plain text and JPEG differently. One name each keeps hashes equal.
+pub fn normal_mime(mime: str) -> str {
+    let m = std.text.ascii_lower_str(mime.trim())
+    if m == "text/plain" || m == "utf8_string" || m == "text/plain; charset=utf-8" { return TEXT.clone() }
+    if m == "image/jpg" { return "image/jpeg" }
+    m
+}
+
+/// Reduces a name another device sent to a plain file name that is safe inside a folder.
+pub fn safe_file_name(name: str) -> str {
+    let start: u64 = 0
+    for i in 0..name.len() {
+        if name.byte(i) == '/' || name.byte(i) == '\\' { start = i + 1 }
+    }
+    let base: view str = name[start..]
+    let kept: Vec<u8> = []
+    for i in 0..base.len() {
+        let c = base.byte(i)
+        let bad = c < 32 || c == 127 || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|'
+        if bad || (kept.is_empty() && (c == '.' || c == ' ')) { continue }
+        kept.push(c)
+    }
+    while kept.len() > 0 && (kept[kept.len() - 1] == '.' || kept[kept.len() - 1] == ' ') {
+        kept.truncate(kept.len() - 1)
+    }
+    let text = std.text.from_utf8(kept) ?? ""
+    let short: view str = text[..text.floor_char_boundary(std.num.min(text.len(), 180))]
+    if short.is_empty() { "buddyclip-file" } else { short.to_owned() }
+}
+
+pub fn Clip.new(id: str, now_ms: u64, device_id: str, device_name: str, mime: str, move payload: Vec<u8>) -> Clip fails { Error } {
+    if payload.is_empty() { fail .Empty }
+    if payload.len() > MAX_PAYLOAD { fail .TooLarge }
+    let mime_type = normal_mime(mime)
+    let meta = Meta {
+        id: id.clone(),
+        created_at_ms: now_ms,
+        origin_device_id: device_id.clone(),
+        origin_device_name: device_name.clone(),
+        content_hash: content_hash(mime_type, payload),
+        mime_type,
+        byte_len: payload.len(),
+    }
+    Clip { meta: move meta, payload: move payload }
+}
+
+pub fn Clip.is_text(c: Clip) -> bool { c.meta.mime_type.starts_with("text/") }
+pub fn Clip.is_image(c: Clip) -> bool { c.meta.mime_type.starts_with("image/") }
+
+priv fn put_json<T: std.Json>(mut out: std.bytes.Bytes, tag: u8, value: T) {
+    out.push_byte(tag)
+    out.push_str(std.json.encode(value))
+}
+
+priv fn put_time(mut out: std.bytes.Bytes, tag: u8, ms: u64) {
+    out.push_byte(tag)
+    out.push_u64_be(ms)
+}
+
+pub fn Message.encode(m: Message, mut out: std.bytes.Bytes) fails { Error } {
+    match m {
+        .Identify(id) => put_json(mut out, T_IDENTIFY, id)
+        .ClipPush(clip) => {
+            if clip.payload.len() > MAX_PAYLOAD { fail .TooLarge }
+            let meta = std.json.encode(clip.meta)
+            out.push_byte(T_CLIP)
+            out.push_u32_be(meta.len().to_u32())
+            out.push_str(meta)
+            out.push_bytes(clip.payload)
+        }
+        .ClipAck(id) => put_json(mut out, T_CLIP_ACK, ClipRef { clip_id: id.clone() })
+        .SyncRequest(s) => put_json(mut out, T_SYNC, s)
+        .Ping(ms) => put_time(mut out, T_PING, ms)
+        .Pong(ms) => put_time(mut out, T_PONG, ms)
+        .Failed(text) => put_json(mut out, T_ERROR, ErrorBody { message: text.clone() })
+        .HistoryClear(ms) => put_time(mut out, T_CLEAR, ms)
+        .Roster(known) => put_json(mut out, T_ROSTER, known)
+        .ClipOffer(id) => put_json(mut out, T_OFFER, ClipRef { clip_id: id.clone() })
+        .ClipWant(id) => put_json(mut out, T_WANT, ClipRef { clip_id: id.clone() })
+        .Beam(b) => put_json(mut out, T_BEAM, b)
+        .Unknown(_) => { fail .BadJson }
+    }
+}
+
+priv fn get_json<T: std.Json>(body: [u8]) -> T fails { Error } {
+    try { std.json.decode_bytes<T>(body)? } catch { _ => { fail .BadJson } }
+}
+
+priv fn get_time(body: [u8]) -> u64 fails { Error } {
+    if body.len != 8 { fail .Truncated }
+    let v: u64 = 0
+    for b in body {
+        v = (v << 8) | b.to_u64()
+    }
+    v
+}
+
+priv fn get_clip(body: [u8]) -> Clip fails { Error } {
+    if body.len < 4 { fail .Truncated }
+    let n = (body[0].to_u64() << 24) | (body[1].to_u64() << 16) | (body[2].to_u64() << 8) | body[3].to_u64()
+    if body.len - 4 < n { fail .Truncated }
+    let meta: Meta = get_json(body[4..4 + n])?
+    let payload = body[4 + n..body.len]
+    if payload.len > MAX_PAYLOAD { fail .TooLarge }
+    if meta.byte_len != payload.len || meta.content_hash != content_hash(meta.mime_type, payload) { fail .BadClip }
+    let name: Option<str> = match meta.file_name {
+        .Some(n) => .Some(safe_file_name(n))
+        .None => .None
+    }
+    let bytes = std.bytes.Bytes.with_capacity(payload.len)
+    bytes.push_bytes(payload)
+    Clip { meta: Meta { file_name: move name, ..meta }, payload: std.bytes.Bytes.into_vec(move bytes) }
+}
+
+pub fn Message.decode(frame: [u8]) -> Message fails { Error } {
+    if frame.len == 0 { fail .Empty }
+    let body = frame[1..frame.len]
+    match frame[0] {
+        T_IDENTIFY => .Identify(get_json<Identity>(body)?)
+        T_CLIP => .ClipPush(get_clip(body)?)
+        T_CLIP_ACK => .ClipAck(get_json<ClipRef>(body)?.clip_id)
+        T_SYNC => .SyncRequest(get_json<Sync>(body)?)
+        T_PING => .Ping(get_time(body)?)
+        T_PONG => .Pong(get_time(body)?)
+        T_ERROR => .Failed(get_json<ErrorBody>(body)?.message)
+        T_CLEAR => .HistoryClear(get_time(body)?)
+        T_ROSTER => .Roster(get_json<Vec<Known>>(body)?)
+        T_OFFER => .ClipOffer(get_json<ClipRef>(body)?.clip_id)
+        T_WANT => .ClipWant(get_json<ClipRef>(body)?.clip_id)
+        T_BEAM => .Beam(get_json<Beam>(body)?)
+        other => .Unknown(other)
+    }
+}

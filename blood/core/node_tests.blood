@@ -1,0 +1,110 @@
+/// Real devices on real sockets: several nodes in one process, stepped in turn.
+namespace buddyclip.node
+
+const KEY: buddyclip.crypto.Key = buddyclip.crypto.Key { bytes: [42; 32] }
+
+bundle Live = { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.os.Libc }
+
+priv fn device(name: str, port: u16, calls: Vec<str>) -> Node needs { Host } fails { std.sys.IoError } {
+    Node.open(Config {
+        key: KEY,
+        device_id: name.clone(),
+        device_name: "$name name",
+        platform: "test",
+        port,
+        seeds: calls.clone(),
+        address: .Some("127.0.0.1"),
+        allow_loopback: true,
+    })?
+}
+
+/// Runs every device for a while, collecting what each one saw.
+priv fn run(mut all: Vec<Node>, mut seen: Vec<Vec<Event>>, rounds: u64) needs { Host } fails { std.sys.IoError } {
+    for _ in 0..rounds {
+        for i in 0..all.len() {
+            all[i].step(1)?
+            for e in move all[i].take_events() { seen[i].push(move e) }
+        }
+    }
+}
+
+priv fn text(s: str, from: str, id: str) -> buddyclip.protocol.Clip needs { std.sys.Clock } fails { buddyclip.protocol.Error } {
+    buddyclip.protocol.Clip.new(id, buddyclip.channel.now_ms(), from, from, buddyclip.protocol.TEXT, std.bytes.of_str(s))?
+}
+
+priv fn clips(events: Vec<Event>) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in events {
+        if e is .ClipArrived { clip, .. } { out.push(clip.meta.id.clone()) }
+    }
+    out
+}
+
+test "pairing with one device links all of them" {
+    provide { Live } {
+        // The phone and the tablet were only ever paired with the laptop.
+        let all: Vec<Node> = [device("laptop", 19455, [])?, device("phone", 19456, ["127.0.0.1:19455"])?, device("tablet", 19457, ["127.0.0.1:19455"])?]
+        let seen: Vec<Vec<Event>> = [[], [], []]
+        run(mut all, mut seen, 60)?
+        for n in all { assert n.peers().len() == 2 }
+
+        assert all[1].share(text("ciao", "phone", "c1")?)
+        run(mut all, mut seen, 60)?
+        assert clips(seen[0]) == ["c1"]
+        assert clips(seen[2]) == ["c1"] // once, though two devices could have passed it on
+
+        // A beam reaches one device and stays out of everyone's shared history.
+        let hover = buddyclip.protocol.Beam.Hover { beam_id: "b", edge: .Right, along: 0.4, progress: 0.9, thumb_b64: .None }
+        assert all[1].beam("laptop", hover)
+        assert all[1].beam_drop("laptop", "b", text("photo", "phone", "c2")?)
+        run(mut all, mut seen, 60)?
+        assert clips(seen[0]) == ["c1", "c2"]
+        assert clips(seen[2]) == ["c1"]
+        assert !all[1].beam("nobody", .Near { level: 1.0 })
+
+        // Clearing on one device clears all of them, and nothing comes back.
+        std.sys.Clock.sleep(std.time.millis(3))
+        all[2].clear(buddyclip.channel.now_ms())
+        run(mut all, mut seen, 60)?
+        assert all[0].history().len() == 0 && all[1].history().len() == 0
+        for n in mut all { n.close() }
+    }
+}
+
+test "a large clip arrives whole while both sides keep talking" {
+    provide { Live } {
+        let all: Vec<Node> = [device("laptop", 19465, [])?, device("phone", 19466, ["127.0.0.1:19465"])?]
+        let seen: Vec<Vec<Event>> = [[], []]
+        run(mut all, mut seen, 30)?
+        let big = std.bytes.Bytes.new()
+        for i in 0..1_500_000u64 { big.push_u64_be(i) }
+        let photo = buddyclip.protocol.Clip.new("photo", buddyclip.channel.now_ms(), "phone", "phone", "image/png", std.bytes.Bytes.into_vec(move big))?
+        assert all[1].share(photo)
+        for i in 0..10u64 {
+            assert all[0].share(text("note $i", "laptop", "n$i")?)
+            run(mut all, mut seen, 1)?
+        }
+        run(mut all, mut seen, 200)?
+        assert clips(seen[0]) == ["photo"]
+        assert clips(seen[1]).len() == 10
+        for n in mut all { n.close() }
+    }
+}
+
+test "a stranger with another key never gets in, and offline copies arrive later" {
+    provide { Live } {
+        let stranger = Node.open(Config { key: buddyclip.crypto.Key { bytes: [1; 32] }, device_id: "stranger", device_name: "x", platform: "test", port: 19477, seeds: ["127.0.0.1:19475"], address: .Some("127.0.0.1"), allow_loopback: true })?
+        let all: Vec<Node> = [device("laptop", 19475, [])?, move stranger]
+        let seen: Vec<Vec<Event>> = [[], []]
+        assert all[0].share(text("copied alone", "laptop", "early")?)
+        run(mut all, mut seen, 60)?
+        assert all[0].peers().len() == 0 && all[1].peers().len() == 0
+
+        all.push(device("phone", 19476, ["127.0.0.1:19475"])?)
+        seen.push([])
+        run(mut all, mut seen, 60)?
+        assert clips(seen[2]) == ["early"]
+        assert clips(seen[1]).len() == 0
+        for n in mut all { n.close() }
+    }
+}

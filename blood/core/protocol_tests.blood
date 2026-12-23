@@ -1,0 +1,39 @@
+namespace buddyclip.protocol
+
+priv fn round_trip(m: Message) -> Message fails { Error } {
+    let b = std.bytes.Bytes.new()
+    m.encode(mut b)?
+    Message.decode(b)?
+}
+
+test "a clip survives the trip and a changed byte does not" {
+    let clip = Clip.new("c1", 5, "phone", "Fold", "image/jpg", b"\xff\xd8\xff\x00\x01")?
+    assert clip.meta.mime_type == "image/jpeg"
+    let m = Message.ClipPush(move clip)
+    assert round_trip(m)? == m
+
+    let b = std.bytes.Bytes.new()
+    m.encode(mut b)?
+    let v = std.bytes.Bytes.into_vec(move b)
+    let last = v.len() - 1
+    v[last] = v[last] ^ 1
+    assert (try Message.decode(v)).is_err()
+}
+
+test "beam signals use the names the other platforms expect" {
+    let m = Message.Beam(.Hover { beam_id: "b", edge: .Right, along: 0.5, progress: 1.0, thumb_b64: .None })
+    let b = std.bytes.Bytes.new()
+    m.encode(mut b)?
+    let text = b.to_str()?
+    assert text.contains("\"t\":\"hover\"") && text.contains("\"edge\":\"right\"")
+    assert round_trip(m)? == m
+    assert Message.decode(b"\x7fnew")? == Message.Unknown(127)
+}
+
+test "file names cannot leave the download folder" {
+    assert safe_file_name("../../.ssh/authorized_keys") == "authorized_keys"
+    assert safe_file_name("C:\\Users\\x\\report.pdf") == "report.pdf"
+    assert safe_file_name(".bashrc") == "bashrc"
+    assert safe_file_name("..") == "buddyclip-file"
+    assert safe_file_name("Foto di Natale.jpg") == "Foto di Natale.jpg"
+}

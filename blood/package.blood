@@ -1,0 +1,10 @@
+/// BuddyClip: a shared clipboard over your own Tailscale network.
+Package {
+    name: "buddyclip"
+    version: "0.2.0"
+    entry: "buddyclip.main"
+    caps: [.Net, .Random, .Clock, .Env, .Stdio, .Fs, .Scheduler]
+    /// Reads a caller's address (`getpeername`), to refuse anyone outside the tailnet.
+    ffi: Ffi { symbols: ["getpeername"] }
+    test_caps: [.Net, .Random, .Clock, .Env, .Stdio, .Fs, .Scheduler]
+}
