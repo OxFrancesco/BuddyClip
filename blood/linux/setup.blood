@@ -1,0 +1,64 @@
+/// The first run on a computer: a key of its own, and a service that starts with the desktop.
+namespace buddyclip.setup
+
+@derive(Copy, Eq, Show)
+pub enum Error { NoFolder, NoKey }
+
+/// Writes a new `config.toml`, readable by this user only. Never touches one that is there.
+pub fn create(folder: str) needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { Error } {
+    let path = "$folder/config.toml"
+    if std.sys.Fs.exists(path) ?? false { return }
+    let key = try { buddyclip.crypto.Key.generate()? } catch { _ => { fail .NoKey } }
+    let raw = try { std.sys.Random.bytes(16)? } catch { _ => { fail .NoKey } }
+    let id = std.enc.hex_str(raw)
+    let name = plain(std.sys.Env.hostname() ?? "")
+    let text = "device_id = \"$id\"\ndevice_name = \"$name\"\nmaster_key = \"${key.text()}\"\nport = 9455\npeers = []\nnotifications = true\nsync_images = true\nskip_sensitive = true\n"
+    let whole = try {
+        std.sys.Fs.make_dir_all(folder)?
+        // 0600: whoever reads the key can read the clipboard.
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384)?
+        let wrote = try std.sys.Fs.write_all(fd, std.bytes.of_str(text))
+        std.sys.Fs.close(move fd)?
+        // Half a file would stop every later run.
+        if wrote.is_err() { std.sys.Fs.remove(path)? }
+        wrote.is_ok()
+    } catch { std.sys.IoError { .. } => false }
+    if !whole { fail .NoFolder }
+}
+
+/// A computer's name goes inside quotes in the file, so keep it to letters, digits and dashes.
+pub fn plain(name: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c == '.' { break }
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' { out.push(c) }
+    }
+    if out.is_empty() { "Linux" } else { std.text.from_utf8_lossy(out) }
+}
+
+/// What systemd runs. A path may hold spaces, and `%` means something to systemd.
+pub fn unit(program: str) -> str {
+    let path = program.replace("\\", "\\\\").replace("\"", "\\\"").replace("%", "%%")
+    "[Unit]\nDescription=BuddyClip, one clipboard for all your devices\nAfter=graphical-session.target\nPartOf=graphical-session.target\n\n[Service]\nExecStart=\"$path\" daemon\nRestart=always\nRestartSec=3\n\n[Install]\nWantedBy=graphical-session.target\n"
+}
+
+/// Installs and starts the service. False when systemd isn't there or refuses.
+pub fn install_service(program: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let home = std.sys.Env.var("HOME") ?? "."
+    let base = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    let dir = if base.is_empty() { "$home/.config/systemd/user" } else { "$base/systemd/user" }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/buddyclip.service", unit(program))?
+    } catch { std.sys.IoError { .. } => { return false } }
+    systemctl(["daemon-reload"]) && systemctl(["enable", "buddyclip.service"]) && systemctl(["restart", "buddyclip.service"])
+}
+
+priv fn systemctl(args: Vec<str>) -> bool needs { std.sys.Process } {
+    let c = std.sys.command("systemctl")
+    std.sys.arg(mut c, "--user")
+    for a in args { std.sys.arg(mut c, a) }
+    c.timeout_ns = 10_000_000_000
+    try { std.sys.run_bytes(c, 65_536)?.status is .Code(0) } catch { std.sys.IoError { .. } => false }
+}

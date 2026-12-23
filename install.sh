@@ -31,7 +31,7 @@ Usage:
 Options:
   --version <tag>   Install a specific release tag (default: latest)
   --dir <path>      Installation directory (default: ~/.local/bin)
-  --service         Initialize config (if missing) and install+start systemd user service
+  --service         Also set this computer up and show the code for your phone
 EOF
       exit 0
       ;;
@@ -96,9 +96,14 @@ mkdir -p "$INSTALL_DIR"
 install -m 0755 "$TMP_DIR/buddyclip" "$INSTALL_DIR/buddyclip"
 echo "==> Installed BuddyClip to $INSTALL_DIR/buddyclip"
 
-if ! command -v wl-copy >/dev/null 2>&1 && ! command -v xclip >/dev/null 2>&1; then
+if ! command -v wl-copy >/dev/null 2>&1; then
   echo ""
-  echo "Note: install 'wl-clipboard' (Wayland) or 'xclip' (X11) for automatic desktop clipboard sync."
+  echo "Note: install 'wl-clipboard' with your package manager. BuddyClip uses it to read and write the clipboard."
+fi
+
+# An update takes over from the version that is running.
+if systemctl --user is-active --quiet buddyclip.service 2>/dev/null; then
+  systemctl --user restart buddyclip.service && echo "==> Restarted BuddyClip"
 fi
 
 if [[ ":$PATH:" != *":$INSTALL_DIR:"* ]]; then
@@ -107,15 +112,10 @@ if [[ ":$PATH:" != *":$INSTALL_DIR:"* ]]; then
 fi
 
 if [[ "$AUTO_SERVICE" -eq 1 ]]; then
-  CFG="${XDG_CONFIG_HOME:-$HOME/.config}/buddyclip/config.toml"
-  if [[ ! -f "$CFG" ]]; then
-    "$INSTALL_DIR/buddyclip" init
-  fi
-  "$INSTALL_DIR/buddyclip" install-service
+  "$INSTALL_DIR/buddyclip" pair
 else
   echo ""
-  echo "Next steps:"
-  echo "  1. buddyclip init              # Generate 256-bit key & show Android QR code"
-  echo "  2. buddyclip install-service   # Auto-start encrypted tailnet daemon on login"
-  echo "  3. Install the Android APK from: https://github.com/$REPO/releases/latest"
+  echo "Now run: buddyclip pair"
+  echo "It sets this computer up and shows a code. Scan it with the Android app:"
+  echo "  https://github.com/$REPO/releases/latest/download/BuddyClip.apk"
 fi

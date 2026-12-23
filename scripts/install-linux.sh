@@ -1,18 +1,12 @@
 #!/usr/bin/env bash
+# Builds BuddyClip for this computer and installs it. Needs Blood: https://github.com/anomalyco/blood
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-echo "==> Building buddyclip release binary for Linux..."
-cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p buddyclip-cli --release
+command -v blood >/dev/null || export PATH="$HOME/.blood/bin:$PATH"
 
-INSTALL_DIR="$HOME/.local/bin"
-mkdir -p "$INSTALL_DIR"
-cp "$ROOT_DIR/target/release/buddyclip" "$INSTALL_DIR/buddyclip"
-chmod +x "$INSTALL_DIR/buddyclip"
-
-echo "==> Installed: $INSTALL_DIR/buddyclip"
-echo ""
-echo "Next steps:"
-echo "  1. buddyclip init                # Generate 256-bit key + print QR code"
-echo "  2. buddyclip install-service     # Auto-start daemon on login (systemd user service)"
-echo "  3. buddyclip status              # Verify tailnet listener & connected devices"
+mkdir -p "$HOME/.local/bin"
+cd "$ROOT_DIR/blood"
+blood build linux -o "$HOME/.local/bin/buddyclip"
+echo "==> Installed $HOME/.local/bin/buddyclip"
+echo "Now run: buddyclip pair"

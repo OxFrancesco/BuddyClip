@@ -54,8 +54,9 @@ priv fn phone(address: str, key_text: str) -> u8
 const HELP: str = """
     BuddyClip: one clipboard for all your devices, over Tailscale.
 
-      buddyclip daemon             run in the background (normally started by systemd)
-      buddyclip pair               show the code that adds another device
+      buddyclip pair               set this computer up, and show the code that adds another device
+      buddyclip install-service    start BuddyClip with the desktop
+      buddyclip daemon             run it here (normally started by systemd)
       buddyclip status             this device and the ones connected
       buddyclip copy [TEXT]        copy TEXT, or what is piped in, on every device
       buddyclip paste              print the newest item
@@ -124,15 +125,32 @@ priv fn beam(args: Vec<str>) -> u8 needs { All } {
     ask(buddyclip.local.Head { cmd: "beam", mime: mime_of(file), file_name: .Some(base_name(file)), to: move to }, bytes)
 }
 
-/// Shows the code to scan with another device.
+priv fn program() -> str needs { std.sys.Fs } { std.sys.Fs.read_link("/proc/self/exe") ?? "buddyclip" }
+
+priv fn install() -> u8 needs { All } {
+    if !buddyclip.setup.install_service(program()) { return complain("systemd didn't start the service. Run `buddyclip daemon` when your desktop starts instead.") }
+    say("BuddyClip is running, and starts with your desktop from now on.")
+    0
+}
+
+/// Shows the code to scan with another device. The first time, it also sets this computer up.
 priv fn pair() -> u8 needs { All } {
     let folder = buddyclip.settings.folder()
-    let settings = try { buddyclip.settings.load("$folder/config.toml")? } catch { _ => { return complain("not set up yet: there is no $folder/config.toml") } }
+    if !(std.sys.Fs.exists("$folder/config.toml") ?? false) {
+        if buddyclip.node.tailnet_address() is .None { return complain("Tailscale is off. Turn it on, then try again.") }
+        try { buddyclip.setup.create(folder)? } catch {
+            buddyclip.setup.Error.NoFolder => { return complain("can't write $folder/config.toml") }
+            buddyclip.setup.Error.NoKey => { return complain("this computer has no source of random numbers") }
+        }
+    }
+    let settings = try { buddyclip.settings.load("$folder/config.toml")? } catch { _ => { return complain("$folder/config.toml can't be read. Check master_key, device_id and port.") } }
     let ip: str = match settings.address {
         .Some(a) => a.clone()
         .None => match buddyclip.node.tailnet_address() { .Some(found) => found.text(), .None => "" }
     }
     if ip.is_empty() { return complain("Tailscale is off. Turn it on, then try again.") }
+    // The other device calls as soon as it has the code, so listen before showing it.
+    if buddyclip.local.ask(buddyclip.settings.socket_path(), buddyclip.local.Head { cmd: "status" }, []) is .None { let _ = install() }
     let code = buddyclip.pairing.write(settings.key, "$ip:${settings.port}", settings.device_name)
     if buddyclip.qr.encode(code) is .Some(q) { say(q.text()) }
     say("Scan this with BuddyClip on the other device, or paste this code there:\n$code\n\nAnyone who has it and is on your Tailscale network can read your clipboard.")
@@ -144,9 +162,8 @@ priv fn daemon(folder: str) -> u8 needs { All } {
         buddyclip.settings.Error.Missing => { return complain("not set up yet: there is no $folder/config.toml") }
         buddyclip.settings.Error.Broken => { return complain("$folder/config.toml can't be read. Check master_key, device_id and port.") }
     }
-    let program = std.sys.Fs.read_link("/proc/self/exe") ?? "buddyclip"
     try {
-        buddyclip.service.run(move settings, folder, buddyclip.settings.socket_path(), program)?
+        buddyclip.service.run(move settings, folder, buddyclip.settings.socket_path(), program())?
         0
     } catch { e => complain("stopped: $e") }
 }
@@ -173,7 +190,9 @@ priv fn dispatch() -> u8 needs { All } {
     }
     if cmd == "daemon" { return daemon(buddyclip.settings.folder()) }
     if cmd == "changed" { return changed() }
-    if cmd == "pair" { return pair() }
+    // `init` was the first step in 0.1.x.
+    if cmd == "pair" || cmd == "init" { return pair() }
+    if cmd == "install-service" { return install() }
     if cmd == "beam" { return beam(args) }
     if cmd == "status" || cmd == "paste" || cmd == "history" || cmd == "clear" || cmd == "demo" {
         return ask(buddyclip.local.Head { cmd: move cmd }, [])

@@ -10,34 +10,28 @@ permissions:
   contents: write
 
 jobs:
-  build-linux-x86_64:
+  build-linux:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-unknown-linux-musl
-      - uses: Swatinem/rust-cache@v2
-      - run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - run: cargo build -p buddyclip-cli --release --target x86_64-unknown-linux-musl
-      - run: cp target/x86_64-unknown-linux-musl/release/buddyclip buddyclip-linux-x86_64
+      - name: Install Blood
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.19/tools/install/install.sh -o install-blood.sh
+          sh install-blood.sh --version 0.0.19
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+      - name: Build
+        run: |
+          cd blood
+          # x86-64-v2 also runs on computers from before 2013.
+          BLOOD_CPU=x86-64-v2 blood build linux -o ../buddyclip-linux-x86_64
+          blood build linux --target linux-arm64 -o ../buddyclip-linux-aarch64
+      - name: Test a first run
+        run: blood/tests/setup.sh ./buddyclip-linux-x86_64
       - uses: actions/upload-artifact@v4
         with:
-          name: buddyclip-linux-x86_64
-          path: buddyclip-linux-x86_64
-
-  build-linux-aarch64:
-    runs-on: ubuntu-24.04-arm
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo build -p buddyclip-cli --release
-      - run: cp target/release/buddyclip buddyclip-linux-aarch64
-      - uses: actions/upload-artifact@v4
-        with:
-          name: buddyclip-linux-aarch64
-          path: buddyclip-linux-aarch64
+          name: buddyclip-linux
+          path: buddyclip-linux-*
 
   build-android:
     runs-on: ubuntu-latest
@@ -59,18 +53,28 @@ jobs:
             "platforms;android-37.1" \
             "build-tools;37.0.0" || true
       - name: Build Android APK
-        run: ./scripts/build-apk.sh
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          BUDDYCLIP_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          test -n "$KEYSTORE_B64" || { echo "the signing key is missing"; exit 1; }
+          export BUDDYCLIP_KEYSTORE="$RUNNER_TEMP/release.p12"
+          echo "$KEYSTORE_B64" | base64 -d > "$BUDDYCLIP_KEYSTORE"
+          ./scripts/build-apk.sh
+          rm "$BUDDYCLIP_KEYSTORE"
       - name: Stage APK
         run: |
           TAG="${GITHUB_REF_NAME:-dev}"
-          cp android/app/build/outputs/apk/debug/app-debug.apk "BuddyClip-${TAG}-android-arm64.apk"
+          cp android/app/build/outputs/apk/release/app-release.apk "BuddyClip-${TAG}-android-arm64.apk"
+          # The same file under a name that never changes, for the website's link.
+          cp "BuddyClip-${TAG}-android-arm64.apk" BuddyClip.apk
       - uses: actions/upload-artifact@v4
         with:
           name: buddyclip-android-apk
-          path: "BuddyClip-*-android-arm64.apk"
+          path: "BuddyClip*.apk"
 
   publish:
-    needs: [build-linux-x86_64, build-linux-aarch64, build-android]
+    needs: [build-linux, build-android]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -87,5 +91,5 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          body_path: .github/release-notes.md
           files: dist/*

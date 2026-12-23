@@ -1,125 +1,100 @@
 # BuddyClip
 
-> **Highly experimental (`v0.1.3`)** — early personal tool, not independently security-audited, protocol and CLI flags may change.
+BuddyClip shares one clipboard between your Linux computer and your Android phone over Tailscale. Devices connect directly with no account and no central server. See [clip.buddytools.org](https://clip.buddytools.org).
 
-A fast, zero-cloud, **end-to-end encrypted universal clipboard** built in **Rust** for **Linux PC (Wayland / X11)** and **Android**, working strictly over your private **Tailscale tailnet**.
+This app is experimental. BuddyClip implements its encryption in Blood, and nobody has audited it.
 
-**Landing page:** [clip.buddytools.org](https://clip.buddytools.org)
+## What you can do
 
-Both the Linux daemon and the Android app share the exact same Rust core ([`buddyclip-core`](crates/buddyclip-core)) — compiled natively to a 16KB-page-aligned ARM64 JNI library (`libbuddyclip_android.so`) for Android.
+Copy text or a picture on Linux and paste it on your phone.
 
----
+From Android, you can send items to your computer in four ways:
+- Share text, pictures or files to BuddyClip from any app.
+- Select text anywhere and choose BuddyClip.
+- Tap the "Send clipboard" Quick Settings tile.
+- Hold a picture, file or clip inside the app and drag it off the side of the screen.
+
+When you drag an item off the phone screen, a beam of coral dots carries it to the top of your laptop screen. Text and pictures land on your clipboard ready to paste. Other files save to Downloads and land on your clipboard so you can paste them too.
+
+From Linux, run `buddyclip beam FILE` to send a file to your phone. Files save to Downloads, and pictures go to the phone's clipboard. Each item can be up to 16 MB.
+
+BuddyClip uses Bluetooth to detect nearby paired devices and show the closest one as your target in the Android app. To turn Bluetooth off on Linux, add `bluetooth = false` to `~/.config/buddyclip/config.toml`.
+
+## Requirements
+
+- Tailscale running on both devices under the same account.
+- Linux on Wayland with `wl-clipboard`, an Intel, AMD or ARM CPU, and glibc 2.34 or newer. Use a desktop such as Hyprland, Sway or KDE Plasma. GNOME is not tested. Version 0.2 drops X11 support.
+- Android 9 or later on ARM64.
+
+BuddyClip does not support Mac or iPhone yet.
 
 ## Install
 
-### Linux PC (One-Line Installer)
-
-Installs the prebuilt `buddyclip` binary (`x86_64` or `aarch64`) to `~/.local/bin/buddyclip` with SHA256 verification:
+On Linux, install the binary and pair your devices:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/OxFrancesco/BuddyClip/main/install.sh | bash
+buddyclip pair
 ```
 
-Then initialize your 256-bit key and enable automatic background startup:
+The first `buddyclip pair` creates your key, installs and starts the systemd user service so BuddyClip launches with your desktop, and prints a QR code.
+
+On Android, download [BuddyClip.apk](https://github.com/OxFrancesco/BuddyClip/releases/latest/download/BuddyClip.apk), open the app, and tap "Scan a code from another device" to scan the QR code on your computer.
+
+## Update from 0.1
+
+On Linux, run the installer again. It restarts the service. Your key and pairing stay in place.
+
+On Android, uninstall 0.1, install 0.2, and scan the QR code again. Android blocks installing 0.2 over 0.1 because 0.1 releases used throwaway signing keys. Starting with 0.2, releases share one permanent key so future updates install normally.
+
+Version 0.2 still syncs clipboards with 0.1.x devices, while the beam only works between 0.2 devices.
+
+## Tailscale access rules
+
+If a device has a Tailscale tag, allow TCP port 9455 to your other devices in your Tailscale access controls.
+
+## Commands
+
+| Command | Action |
+| --- | --- |
+| `buddyclip pair` | Set up this computer and show the pairing QR code |
+| `buddyclip install-service` | Install and start the systemd user service |
+| `buddyclip daemon` | Run the service in the foreground |
+| `buddyclip status` | Show this device and connected devices |
+| `buddyclip copy [TEXT]` | Copy text or piped input to every device |
+| `buddyclip paste` | Print the newest item |
+| `buddyclip history` | List recent items |
+| `buddyclip clear` | Clear history on every device |
+| `buddyclip beam [FILE] [--to NAME]` | Send a file or the newest clip to one device |
+| `buddyclip demo` | Play the beam animation on this screen |
+
+## Security
+
+Every connection runs an X25519 key exchange authenticated with your shared 256-bit key and BLAKE3, then encrypts frames with XChaCha20-Poly1305. BuddyClip only accepts Tailscale addresses.
+
+History holds up to 25 items in memory. BuddyClip skips clips that password managers mark as private. On Android, the app encrypts your key with the Android Keystore.
+
+Nobody has audited the Blood encryption code in `blood/core`, so treat BuddyClip as experimental.
+
+## Build from source
+
+BuddyClip 0.2 uses [Blood](https://github.com/anomalyco/blood) 0.0.19.
+
+- `blood/core` contains encryption, protocol and beam code.
+- `blood/linux` contains the Linux service and command line tool.
+- `blood/android` contains the engine for Android.
+- `android` contains the Kotlin and Compose app.
+- `crates` keeps the old Rust 0.1 code for reference and tests.
+- `docs` contains the website.
+
+Build the Linux binary with Blood 0.0.19:
 
 ```bash
-buddyclip init              # generates key, detects Tailscale IP, prints pairing QR code
-buddyclip install-service   # installs & starts ~/.config/systemd/user/buddyclip.service
+cd blood && blood build linux -o buddyclip
 ```
 
-*(Or run the installer with `--service` to do all three in one go: `curl -fsSL https://raw.githubusercontent.com/OxFrancesco/BuddyClip/main/install.sh | bash -s -- --service`)*
+Build the Android APK with Blood 0.0.19, Android SDK, NDK 29 and Java 21:
 
-### Android App
-
-1. Download **`BuddyClip-*-android-arm64.apk`** from the [**Latest GitHub Release**](https://github.com/OxFrancesco/BuddyClip/releases/latest) (directly on your phone or send via Taildrop: `tailscale file cp BuddyClip-*-android-arm64.apk <your-phone>:`).
-2. Install the APK on Android.
-3. Open **BuddyClip** → tap **Scan QR** → scan the terminal QR code from `buddyclip init` (or `buddyclip pair`).
-
----
-
-## Seamless Workflow
-
-### PC → Android (Automatic, 0 taps)
-- Press `Ctrl+C` on your PC (plain text or PNG/JPEG screenshot).
-- `wl-paste --watch` captures it immediately, encrypts it, and pushes it over the persistent Tailscale connection.
-- Android's foreground service writes it straight to the Android system clipboard and displays a quiet preview notification with a 1-tap **Copy** fallback.
-
-### Android → PC (1 tap from anywhere)
-- **Floating text-selection menu:** Highlight text in any app → tap **"Send to PC (BuddyClip)"** right next to Copy (`ACTION_PROCESS_TEXT`).
-- **Share Sheet:** Share any link, text, or image → pick **BuddyClip** (`ACTION_SEND`).
-- **Quick Settings Tile:** Swipe down → tap **"Send to PC"** (50ms invisible focus trampoline reads Android's clipboard and sends without switching apps).
-- **Persistent Notification:** Tap **"Send Clipboard"** directly from the notification shade.
-- **Open App:** Auto-syncs your current Android clipboard on open and shows RAM-only history with image previews.
-
----
-
-## Security Architecture
-
-1. **Strictly Tailnet-Only (`100.64.0.0/10` & `fd7a:115c:a1e0::/48`)**
-   - The Linux daemon binds exclusively to your local Tailscale IP — never `0.0.0.0` or LAN.
-   - Both server and client reject any IP outside Tailscale's CGNAT/ULA prefixes before exchanging a single protocol byte.
-2. **End-to-End Encryption with Perfect Forward Secrecy (on top of WireGuard)**
-   - Every TCP session performs a mutually-authenticated **X25519 ephemeral ECDH + 256-bit PSK** handshake (`BLAKE3` keyed tags, constant-time verification, ±5 minute replay window).
-   - Directional session keys and nonces are derived via `BLAKE3` KDF and encrypted with **XChaCha20-Poly1305 AEAD** using strictly monotonic frame sequence counters and authenticated framing headers (AAD).
-   - Even another device on your tailnet without your 256-bit key cannot connect, read, inject, or replay clips.
-3. **Zero Plaintext Disk History & Sensitive Clip Filtering**
-   - Synced clips live in **RAM only** (bounded ring buffer: 25 items / 64 MiB).
-   - On Wayland, password manager copies (`CLIPBOARD_STATE=sensitive`, `x-kde-passwordManagerHint`, KeePassXC/Bitwarden/1Password hints) are automatically skipped.
-   - On Android 13+, clips flagged with `ClipDescription.EXTRA_IS_SENSITIVE` are automatically skipped.
-   - On Android, your paired key is encrypted at rest using a hardware-backed **Android Keystore AES-256-GCM** key.
-
----
-
-## Tailscale ACL Note (Tagged Devices)
-
-If your Android phone uses a Tailscale tag (for example `tag:phone`) with restricted ACLs, allow TCP port `9455` to your PC in the Tailscale Admin Console **Access Controls**:
-
-```json
-{
-  "action": "accept",
-  "src": ["tag:phone"],
-  "dst": ["autogroup:self:9455"]
-}
-```
-
-*(Run `buddyclip peers` on your PC to automatically check for tagged devices and print the exact ACL snippet.)*
-
----
-
-## CLI Reference
-
-| Command | Description |
-|---|---|
-| `buddyclip init` | Generate 256-bit key (or `--passphrase` / `--pair-uri`), detect Tailscale IP, print QR code |
-| `buddyclip daemon` | Run the tailnet-only encrypted clipboard daemon |
-| `buddyclip install-service` | Install, enable, and start `~/.config/systemd/user/buddyclip.service` |
-| `buddyclip pair` | Re-display the terminal QR code and `buddyclip://pair?...` URI |
-| `buddyclip status` | Show Tailscale bind address, key fingerprint, clipboard backend, and connected peers |
-| `buddyclip history` | List recent in-memory synced clips |
-| `buddyclip copy [text]` | Push text (args or stdin) to local clipboard and all connected tailnet devices |
-| `buddyclip paste` | Output the latest synced clip to stdout |
-| `buddyclip clear` | Wipe in-memory clipboard history |
-| `buddyclip peers` | Inspect Tailscale peers and tagged ACL requirements |
-
----
-
-## Building from Source
-
-### Linux
-```bash
-./scripts/install-linux.sh
-```
-
-### Android APK (with Rust JNI library)
-Requires Rust (`rustup target add aarch64-linux-android`), Android SDK, Android NDK 29+, and Java 21:
 ```bash
 ./scripts/build-apk.sh
 ```
-
-## Project Layout
-
-- [`crates/buddyclip-core`](crates/buddyclip-core) — Pure-Rust E2EE crypto, binary protocol, Tailscale IP enforcement, pairing URI, and persistent sync client.
-- [`crates/buddyclip-cli`](crates/buddyclip-cli) — Linux Wayland/X11 daemon, CLI, local IPC socket, terminal QR renderer, and systemd installer.
-- [`crates/buddyclip-android`](crates/buddyclip-android) — Rust `cdylib` (`libbuddyclip_android.so`) JNI bridge for Android.
-- [`android/`](android) — Material 3 Jetpack Compose Android app.
-- [`install.sh`](install.sh) — One-line Linux installer downloading verified release binaries.

@@ -21,9 +21,22 @@ android {
         }
     }
 
+    // Releases carry one permanent key, so each version installs over the last. Without the key,
+    // for example on your own computer, the debug key signs instead.
+    val releaseKey = System.getenv("BUDDYCLIP_KEYSTORE")
+    signingConfigs {
+        if (releaseKey != null) create("release") {
+            storeFile = file(releaseKey)
+            storePassword = System.getenv("BUDDYCLIP_KEYSTORE_PASSWORD")
+            keyAlias = "buddyclip"
+            keyPassword = storePassword
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName(if (releaseKey != null) "release" else "debug")
         }
     }
 

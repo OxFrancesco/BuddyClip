@@ -12,7 +12,7 @@ if [[ -z "${JAVA_HOME:-}" ]] && command -v mise >/dev/null 2>&1; then
   export JAVA_HOME
 fi
 
-GRADLE_ARGS=(":app:assembleDebug" "--no-daemon")
+GRADLE_ARGS=(":app:assembleRelease" "--no-daemon")
 
 # On ARM64 Linux hosts, Android build-tools' bundled aapt2 is x86_64; pass a wrapper if present.
 AAPT2_BIN="${AAPT2_OVERRIDE:-}"
@@ -27,7 +27,7 @@ echo "==> Building BuddyClip Android APK..."
 cd "$ROOT_DIR/android"
 ./gradlew "${GRADLE_ARGS[@]}"
 
-APK="$ROOT_DIR/android/app/build/outputs/apk/debug/app-debug.apk"
+APK="$ROOT_DIR/android/app/build/outputs/apk/release/app-release.apk"
 echo "==> Built APK: $APK ($(du -h "$APK" | cut -f1))"
 echo "    Install over USB/wireless ADB: adb install -r \"$APK\""
 echo "    Or send via Taildrop:          tailscale file cp \"$APK\" <your-android-device>:"
