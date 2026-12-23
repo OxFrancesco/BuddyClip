@@ -22,6 +22,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -212,7 +213,10 @@ private fun App(note: String?, say: (String?) -> Unit, sendClipboard: () -> Unit
 private fun Note(text: String?, modifier: Modifier) {
     var last by remember { mutableStateOf("") }
     if (text != null) last = text
-    AnimatedVisibility(text != null, modifier.navigationBarsPadding().padding(bottom = 76.dp), fadeIn(tween(200)), fadeOut(tween(120))) {
+    // Above the strip that shows what is being sent.
+    val sending by Transfers.all.collectAsState()
+    val lift by animateDpAsState(if (sending.isEmpty()) 76.dp else 152.dp, tween(220, easing = Look.EaseOut), label = "note")
+    AnimatedVisibility(text != null, modifier.navigationBarsPadding().padding(bottom = lift), fadeIn(tween(200)), fadeOut(tween(120))) {
         Box(Modifier.padding(horizontal = 16.dp).clip(Corner).background(Look.colors.popover).border(1.dp, Look.colors.border, Corner).padding(horizontal = 14.dp, vertical = 10.dp)) {
             Words(last, style = Type.Label)
         }
