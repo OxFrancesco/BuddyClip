@@ -3,8 +3,12 @@ Package {
     name: "buddyclip"
     version: "0.2.0"
     entry: "buddyclip.main"
-    caps: [.Net, .Random, .Clock, .Env, .Stdio, .Fs, .Scheduler]
+    deps: [Dep { name: "image", source: .Blood }, Dep { name: "toml", source: .Blood }]
+    caps: [.Net, .Random, .Clock, .Env, .Stdio, .Fs, .Process, .Scheduler]
     /// Reads a caller's address (`getpeername`), to refuse anyone outside the tailnet.
-    ffi: Ffi { symbols: ["getpeername"] }
-    test_caps: [.Net, .Random, .Clock, .Env, .Stdio, .Fs, .Scheduler]
+    ffi: Ffi {
+        symbols: ["getpeername", "bc_memfd", "bc_send_fd"]
+        linux: Link { c_sources: ["linux/fd.c"] }
+    }
+    test_caps: [.Net, .Random, .Clock, .Env, .Stdio, .Fs, .Process, .Scheduler]
 }

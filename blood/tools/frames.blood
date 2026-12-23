@@ -1,0 +1,55 @@
+/// Renders the beam to PNG files, to check the look without a screen.
+/// `buddyclip frames DIR`
+namespace buddyclip.frames
+
+/// A small sunset, standing in for a photo.
+pub fn photo() -> buddyclip.paint.Picture {
+    let rgba: Vec<u8> = []
+    for y in 0..88u64 {
+        for x in 0..132u64 {
+            let sun = (x.to_i64() - 88) * (x.to_i64() - 88) + (y.to_i64() - 44) * (y.to_i64() - 44) < 110
+            let peak = 30 + (if x > 40 { x - 40 } else { 40 - x })
+            let c: u32 = if sun { 0xfff1c9 } else if y > 58 { 0x2b4a5e } else if y > peak && x < 80 { 0x17202f } else { 0x26314f + ((y * 3) << 16).to_u32() + (y << 8).to_u32() }
+            rgba.push(((c >> 16) & 255).to_u8())
+            rgba.push(((c >> 8) & 255).to_u8())
+            rgba.push((c & 255).to_u8())
+            rgba.push(255)
+        }
+    }
+    buddyclip.paint.Picture { w: 132, h: 88, rgba: move rgba }
+}
+
+priv fn render(dir: str, name: str, theme: buddyclip.beam.Theme, backdrop: u32) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, image.Error } {
+    let c = buddyclip.paint.Canvas.new(1512, 982, 1)
+    let s = buddyclip.beam.Scene.new(.Receiver)
+    let item: Option<buddyclip.paint.Picture> = .Some(photo())
+    let shots: [f64; 7] = [0.90, 1.05, 1.16, 1.30, 1.45, 1.62, 2.20]
+    let shot: u64 = 0
+    let spent: i64 = 0
+    let frames: u64 = 0
+    for i in 0..300u64 {
+        let t = i.to_f64() / 120.0
+        if i < 120 {
+            let p = if t > 0.35 { 1.0 } else { t / 0.35 }
+            s.apply(.Hover { beam_id: "a", edge: .Right, along: 0.6, progress: p, thumb_b64: .None }, t)
+        }
+        if i == 120 { s.apply(.Drop { beam_id: "a" }, t) }
+        if i == 168 { s.apply(.Landed { beam_id: "a", ok: true, message: "" }, t) }
+        let .Some(f) = s.frame(t, 1.54) else { continue }
+        let began = std.sys.Clock.now()
+        let _ = c.draw(f, theme, item)
+        spent += (std.sys.Clock.now() - began).to_i64()
+        frames += 1
+        if shot < 7 && t >= shots[shot] {
+            std.sys.Fs.write("$dir/$name-$shot.png", c.png(backdrop)?)?
+            shot += 1
+        }
+    }
+    let _ = try std.sys.Stdio.write_out("$name: $frames frames, ${spent / 1000 / std.num.max(frames.to_i64(), 1)} us each\n")
+}
+
+/// Every key moment of a beam, on the dark and the light theme.
+pub fn write_all(dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, image.Error } {
+    render(dir, "graphite", buddyclip.beam.GRAPHITE, 0x111214)?
+    render(dir, "paper", buddyclip.beam.PAPER, 0xf6f5f2)?
+}

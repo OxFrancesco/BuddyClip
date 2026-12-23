@@ -285,6 +285,7 @@ async fn run_client_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn connect_and_run_session(
     config: &ClientConfig,
     cmd_rx: &mut mpsc::Receiver<ControlCommand>,

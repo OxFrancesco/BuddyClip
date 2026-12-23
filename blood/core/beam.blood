@@ -1,0 +1,322 @@
+/// The beam: hold something on one device, drag it off the edge, and it lands on the next one.
+///
+/// Everything that must look the same on every platform lives here: the dithered glow, the path
+/// the item takes and the timing. Platform code draws a `Frame` and decides nothing.
+namespace buddyclip.beam
+
+/// Dither cell in density-independent pixels.
+pub const CELL: f32 = 4.0
+
+/// Which theme colour a lit cell takes. The values are in `Theme`.
+@derive(Copy, Eq, Show)
+pub enum Ink { Core, Coral, Rim }
+
+/// The design system's colours, as `0xRRGGBB`. The centre is the lightest colour on dark and
+/// coral on light, where a dark centre would look like a hole and not like light.
+@derive(Copy, Eq)
+pub struct Theme {
+    pub core: u32
+    pub coral: u32
+    pub rim: u32
+    pub pill: u32
+    pub on_pill: u32
+    pub outline: u32
+}
+
+pub const GRAPHITE: Theme = Theme { core: 0xeeeff1, coral: 0xe8654f, rim: 0x9a9ca3, pill: 0x1a1b1e, on_pill: 0xeeeff1, outline: 0x313238 }
+pub const PAPER: Theme = Theme { core: 0xe8654f, coral: 0xe8654f, rim: 0x706e68, pill: 0xffffff, on_pill: 0x1d1c1a, outline: 0xdfddd7 }
+
+pub fn Theme.color(t: Theme, ink: Ink) -> u32 {
+    match ink { .Core => t.core, .Coral => t.coral, .Rim => t.rim }
+}
+
+@derive(Copy) priv struct Stop { at: f32, ink: Ink, density: f32 }
+
+/// From the centre of the glow to its rim. `density` is the share of cells that are lit; the
+/// others stay clear, so text underneath can still be read.
+const STOPS: [Stop; 11] = [
+    Stop { at: 0.00, ink: .Core, density: 0.95 },
+    Stop { at: 0.12, ink: .Core, density: 0.80 },
+    Stop { at: 0.30, ink: .Rim, density: 0.50 },
+    Stop { at: 0.42, ink: .Coral, density: 0.66 },
+    Stop { at: 0.52, ink: .Coral, density: 0.88 },
+    Stop { at: 0.62, ink: .Coral, density: 0.92 },
+    Stop { at: 0.70, ink: .Coral, density: 0.80 },
+    Stop { at: 0.78, ink: .Coral, density: 0.62 },
+    Stop { at: 0.85, ink: .Rim, density: 0.42 },
+    Stop { at: 0.92, ink: .Rim, density: 0.20 },
+    Stop { at: 1.00, ink: .Rim, density: 0.00 },
+]
+
+priv fn clamp01(x: f32) -> f32 { if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x } }
+priv fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+priv fn smooth(a: f32, b: f32, x: f32) -> f32 {
+    let t = clamp01((x - a) / (b - a))
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// 8x8 Bayer threshold in (0, 1). Cells count from the corner of the screen, so the grid never
+/// moves; only the light passing through it does.
+pub fn bayer(x: u32, y: u32) -> f32 {
+    let v: u32 = 0
+    for bit in 0..3u32 {
+        let xb = (x >> bit) & 1
+        let yb = (y >> bit) & 1
+        v |= ((xb ^ yb) << (5 - 2 * bit)) | (yb << (4 - 2 * bit))
+    }
+    (v.to_f32() + 0.5) / 64.0
+}
+
+/// The colour of one glow cell, or none when it is off. `t` is its distance from the centre,
+/// where 1 is the rim.
+pub fn glow_cell(x: u32, y: u32, t: f32, f: Frame) -> Option<Ink> {
+    if t >= 1.0 || f.intensity <= 0.0 { return .None }
+    let i: u64 = 0
+    while i < 9 && t > STOPS[i + 1].at { i += 1 }
+    let a = STOPS[i]
+    let b = STOPS[i + 1]
+    let k = clamp01((t - a.at) / (b.at - a.at))
+    // On release the middle burns to one colour while the rim keeps its own.
+    let burn = f.flash * (1.0 - smooth(0.55, 0.92, t))
+    // Then the light leaves as a ring: the inside empties first.
+    let ring = mix(1.0, smooth(0.45, 0.80, t), f.hollow)
+    let density = mix(mix(a.density, b.density, k), 0.88, f.flash * (1.0 - smooth(0.80, 1.0, t)))
+    if density * ring * f.intensity <= bayer(x, y) { return .None }
+    // A second, offset grid picks the band, so bands interlock instead of blending.
+    let pick = bayer(x + 3, y + 5)
+    if burn > pick { return .Some(.Core) }
+    .Some(if k > pick { b.ink } else { a.ink })
+}
+
+/// Everything needed to draw one moment. Positions are 0..1 of the screen. `radius` is a share
+/// of the screen's long side.
+@derive(Copy)
+pub struct Frame {
+    pub glow_x: f32 = 0.0
+    pub glow_y: f32 = 0.0
+    pub radius: f32 = 0.0
+    pub intensity: f32 = 0.0
+    pub flash: f32 = 0.0
+    pub hollow: f32 = 0.0
+    pub item_x: f32 = 0.0
+    pub item_y: f32 = 0.0
+    pub item_scale: f32 = 1.0
+    /// Share of the item's cells that are drawn: it dissolves through the same grid.
+    pub item_cover: f32 = 0.0
+    /// The streak behind a moving item, as a share of the screen.
+    pub trail_x: f32 = 0.0
+    pub trail_y: f32 = 0.0
+    /// 0..1 how far the landing pill is open.
+    pub pill: f32 = 0.0
+    /// 0..1 how much of the check mark is drawn.
+    pub check: f32 = 0.0
+    pub failed: bool = false
+}
+
+const RADIUS: f32 = 0.34
+const FLASH_IN: f32 = 0.07
+const FLASH_OUT: f32 = 0.22
+const RING: f32 = 0.46
+const FLY_START: f32 = 0.09
+const FLY: f32 = 0.66
+const PILL_HOLD: f32 = 1.5
+/// Give up on a payload that never comes.
+const PAYLOAD_WAIT: f32 = 30.0
+/// A phone that vanishes mid-drag must not leave the glow on this screen.
+const HOVER_WAIT: f32 = 2.5
+const LAND_X: f32 = 0.5
+const LAND_Y: f32 = 0.03
+
+@derive(Copy, Eq)
+pub enum Side {
+    /// The item leaves this screen. The app draws the item under the finger itself.
+    Sender
+    /// The item arrives on this screen.
+    Receiver
+}
+
+@derive(Copy)
+priv enum Phase {
+    Idle
+    Hover { heard: f64 }
+    Cancelled
+    Dropped { at: f64, landed: f64, ok: bool }
+}
+
+/// Critically damped, so it never overshoots. A new target keeps the current speed.
+@derive(Copy)
+priv struct Spring { x: f32 = 0.0, v: f32 = 0.0, to: f32 = 0.0 }
+
+priv fn Spring.step(mut s: Spring, response: f32, dt: f32) {
+    let w = 6.2831855 / response
+    let d = s.x - s.to
+    let b = s.v + w * d
+    let decay = (0.0 - w * dt).exp()
+    s.x = s.to + (d + b * dt) * decay
+    s.v = (s.v - w * b * dt) * decay
+}
+
+/// Plays one beam. Give it signals, ask it for frames.
+pub struct Scene {
+    priv side: Side
+    priv phase: Phase = .Idle
+    priv id: str = ""
+    priv edge: buddyclip.protocol.Edge = .Right
+    priv along: Spring = Spring {}
+    priv push: Spring = Spring {}
+    priv last: f64 = -1.0
+    /// Keeps the glow and the fades, drops the flight.
+    pub reduced_motion: bool = false
+}
+
+pub fn Scene.new(side: Side) -> Scene { Scene { side } }
+
+pub fn Scene.active(s: Scene) -> bool { !(s.phase is .Idle) }
+
+priv fn opposite(e: buddyclip.protocol.Edge) -> buddyclip.protocol.Edge {
+    match e { .Left => .Right, .Right => .Left, .Top => .Bottom, .Bottom => .Top }
+}
+
+/// Takes a signal at `now`, in seconds on any clock that only moves forward.
+pub fn Scene.apply(mut s: Scene, signal: buddyclip.protocol.Beam, now: f64) {
+    match signal {
+        .Hover { beam_id, edge, along, progress, .. } => {
+            if s.phase is .Dropped { .. } && beam_id == s.id { return } // already let go
+            if beam_id != s.id || !(s.phase is .Hover { .. }) {
+                if !(s.phase is .Cancelled) { s.push = Spring {} }
+                s.along = Spring { x: along.to_f32(), to: along.to_f32() }
+                s.id = beam_id.clone()
+            }
+            s.edge = if s.side == .Receiver { edge } else { opposite(edge) }
+            s.along.to = along.to_f32()
+            s.push.to = progress.to_f32()
+            s.phase = .Hover { heard: now }
+        }
+        .Cancel { beam_id } => {
+            if beam_id == s.id && s.phase is .Hover { .. } {
+                s.push.to = 0.0
+                s.phase = .Cancelled
+            }
+        }
+        .Drop { beam_id } => {
+            if beam_id != s.id {
+                // Nothing hovered first, for example `buddyclip beam` in a terminal.
+                s.id = beam_id.clone()
+                s.along = Spring { x: 0.55, to: 0.55 }
+                s.push = Spring {}
+                s.edge = if s.side == .Receiver { .Right } else { .Left }
+            }
+            s.push.to = 1.0
+            s.phase = .Dropped { at: now, landed: -1.0, ok: true }
+        }
+        .Landed { beam_id, ok, .. } => {
+            if beam_id != s.id { return }
+            if s.phase is .Dropped { at, landed, .. } && landed < 0.0 {
+                s.phase = .Dropped { at, landed: now, ok }
+            }
+        }
+        .Near { .. } => {}
+    }
+}
+
+/// Moves on to `now` and says what to draw, or none once it is over. `aspect` is width / height.
+pub fn Scene.frame(mut s: Scene, now: f64, aspect: f32) -> Option<Frame> {
+    if s.phase is .Idle { return .None }
+    let dt: f32 = if s.last < 0.0 { 0.008 } else { std.num.clamp((now - s.last).to_f32(), 0.0, 0.05) }
+    s.last = now
+    s.push.step(0.28, dt)
+    s.along.step(0.18, dt)
+    let push = clamp01(s.push.x)
+    let at = clamp01(s.along.x)
+    let (ax, ay, nx, ny): (f32, f32, f32, f32) = match s.edge {
+        .Left => (0.0, at, 1.0, 0.0)
+        .Right => (1.0, at, -1.0, 0.0)
+        .Top => (at, 0.0, 0.0, 1.0)
+        .Bottom => (at, 1.0, 0.0, -1.0)
+    }
+    // The item only peeks in once it is really being pushed across.
+    let peek = smooth(0.55, 1.0, push)
+    let inset = mix(-0.05, 0.022, peek)
+    let f = Frame {
+        glow_x: ax,
+        glow_y: ay,
+        radius: RADIUS * (0.35 + 0.65 * push),
+        intensity: smooth(0.0, 0.35, push),
+        item_x: ax + nx * inset,
+        item_y: ay + ny * inset,
+        item_cover: peek,
+    }
+    let phase = s.phase
+    match phase {
+        .Idle => {}
+        .Hover { heard } => {
+            if now - heard > HOVER_WAIT.to_f64() {
+                s.push.to = 0.0
+                s.phase = .Cancelled
+            }
+        }
+        .Cancelled => {
+            if push < 0.004 { s.phase = .Idle }
+        }
+        .Dropped { at: dropped, landed, ok } => {
+            let t = (now - dropped).to_f32()
+            let since = if landed < 0.0 { -1.0 } else { (now - landed).to_f32() }
+            fly(mut f, s, t, since, ok, aspect, nx, ny)
+            let arrived = if landed < 0.0 { PAYLOAD_WAIT } else { std.num.max((landed - dropped).to_f32(), FLY_START + FLY) + PILL_HOLD }
+            let end = if s.side == .Sender { RING + 0.1 } else { arrived }
+            if t > end { s.phase = .Idle }
+        }
+    }
+    if s.phase is .Idle {
+        s.last = -1.0
+        return .None
+    }
+    if s.side == .Sender { f.item_cover = 0.0 }
+    .Some(f)
+}
+
+priv fn ease(x: f32) -> f32 {
+    let t = clamp01(x)
+    if t < 0.5 { return 4.0 * t * t * t }
+    let u = 2.0 - 2.0 * t
+    1.0 - u * u * u / 2.0
+}
+
+priv fn fly(mut f: Frame, s: Scene, t: f32, since_landed: f32, ok: bool, aspect: f32, nx: f32, ny: f32) {
+    let ring = clamp01(t / RING)
+    let left = 1.0 - ring
+    f.flash = if s.reduced_motion { 0.0 } else { smooth(0.0, FLASH_IN, t) * (1.0 - smooth(FLASH_IN, FLASH_OUT, t)) }
+    if !s.reduced_motion { f.radius = f.radius * (1.0 + 0.95 * (1.0 - left * left * left)) }
+    f.hollow = smooth(FLASH_IN, FLASH_OUT + 0.05, t)
+    f.intensity = std.num.max(smooth(0.0, FLASH_IN, t), f.intensity) * (1.0 - smooth(0.12, RING, t))
+    if s.side == .Sender { return }
+
+    // Straight in from the edge, then a curve up into the pill.
+    let x0 = f.item_x
+    let y0 = f.item_y
+    let x1 = x0 + nx * 0.30
+    let y1 = y0 + ny * 0.30 * std.num.min(aspect, 1.6)
+    let raw = clamp01((t - FLY_START) / FLY)
+    if s.reduced_motion {
+        f.item_cover = f.item_cover * (1.0 - smooth(0.0, 0.25, t))
+    } else {
+        let a = ease(raw)
+        let b = ease(raw - 0.045)
+        let u = 1.0 - a
+        let w = 1.0 - b
+        f.item_x = u * u * x0 + 2.0 * u * a * x1 + a * a * LAND_X
+        f.item_y = u * u * y0 + 2.0 * u * a * y1 + a * a * LAND_Y
+        f.trail_x = f.item_x - (w * w * x0 + 2.0 * w * b * x1 + b * b * LAND_X)
+        f.trail_y = f.item_y - (w * w * y0 + 2.0 * w * b * y1 + b * b * LAND_Y)
+        f.item_scale = mix(1.0, 0.24, smooth(0.35, 1.0, raw))
+        f.item_cover = std.num.max(f.item_cover, smooth(0.0, 0.10, t)) * (1.0 - smooth(0.88, 1.0, raw))
+    }
+    f.pill = smooth(0.18, 0.40, t)
+    if since_landed >= 0.0 {
+        let touchdown = FLY_START + FLY * (if s.reduced_motion { 0.3 } else { 0.95 })
+        let since = std.num.min(since_landed, t - touchdown)
+        f.check = smooth(0.0, 0.28, since)
+        f.failed = !ok
+        f.pill = f.pill * (1.0 - smooth(PILL_HOLD - 0.35, PILL_HOLD - 0.05, since))
+    }
+}

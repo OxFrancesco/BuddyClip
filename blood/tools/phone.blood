@@ -1,0 +1,30 @@
+/// Plays the phone's part of a beam, to test a computer without one.
+/// `buddyclip phone ADDRESS PAIRING_KEY`
+namespace buddyclip.phone
+
+priv fn next(fd: std.os.Fd, mut s: buddyclip.crypto.Session, m: buddyclip.protocol.Message) needs { std.sys.Net } fails { buddyclip.channel.Error } {
+    buddyclip.channel.send(fd, mut s.send, m)?
+}
+
+pub fn beam(fd: std.os.Fd, key: buddyclip.crypto.Key) -> bool
+    needs { std.sys.Net, std.sys.Random, std.sys.Clock }
+    fails { buddyclip.channel.Error, buddyclip.protocol.Error, image.Error } {
+    let s = buddyclip.channel.call(fd, key)?
+    next(fd, mut s, .Identify(buddyclip.protocol.Identity { device_id: "test-phone", device_name: "Test phone", platform: "android", protocol_version: buddyclip.protocol.FEATURE_LEVEL }))?
+    let p = buddyclip.frames.photo()
+    let png = image.png_encode(image.Image { w: p.w.to_u32(), h: p.h.to_u32(), pixels: p.rgba.clone() })?
+    let id = "beam-${buddyclip.channel.now_ms()}"
+    for i in 0..90u64 {
+        let push = std.num.min(i.to_f64() / 25.0, 1.0)
+        let thumb: Option<str> = if i == 0 { .Some(std.enc.base64_str(png, .Standard)) } else { .None }
+        next(fd, mut s, .Beam(.Hover { beam_id: id.clone(), edge: .Right, along: 0.6, progress: push, thumb_b64: move thumb }))?
+        std.sys.Clock.sleep(std.time.millis(16))
+    }
+    next(fd, mut s, .Beam(.Drop { beam_id: id.clone() }))?
+    let clip = buddyclip.protocol.Clip.new(id, buddyclip.channel.now_ms(), "test-phone", "Test phone", "image/png", move png)?
+    clip.meta.beam_id = .Some(id.clone())
+    next(fd, mut s, .ClipPush(move clip))?
+    loop {
+        if buddyclip.channel.receive(fd, mut s.recv)? is .Beam(.Landed { ok, .. }) { return ok }
+    }
+}

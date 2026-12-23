@@ -1,0 +1,71 @@
+/// How the command line talks to the running service: one request, one reply, over a socket only
+/// this user can open. Each is a line of JSON, then `len` raw bytes.
+namespace buddyclip.local
+
+@derive(std.Json)
+pub struct Head {
+    /// What to do, in a request. Empty in a reply.
+    pub cmd: str = ""
+    pub ok: bool = true
+    pub text: str = ""
+    pub mime: str = ""
+    @std.Json(omit_empty) pub file_name: Option<str> = .None
+    /// Beam to the device with this name.
+    pub to: str = ""
+    pub len: u64 = 0
+}
+
+pub struct Packet { pub head: Head, pub payload: Vec<u8> }
+
+pub fn send(fd: std.os.Fd, move head: Head, payload: [u8]) -> bool needs { std.sys.Net } {
+    head.len = payload.len
+    let b = std.bytes.Bytes.new()
+    b.push_str(std.json.encode(head))
+    b.push_byte('\n')
+    b.push_bytes(payload)
+    (try std.sys.Net.send(fd, b)).is_ok()
+}
+
+/// Reads one packet. Gives up after `patience_ms` of silence, so a stuck program can't hold up
+/// the service.
+pub fn receive(fd: std.os.Fd, patience_ms: u64) -> Option<Packet> needs { std.sys.Net, std.sys.Clock } {
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let b = std.bytes.Bytes.new()
+    let line: Option<u64> = .None
+    let head = Head {}
+    let quiet: u64 = 0
+    loop {
+        if line is .None {
+            let at = std.bytes.find_byte(b, 0, b.len(), '\n')
+            if at < b.len() {
+                head = try { std.json.decode_bytes<Head>(b.view_range(0, at))? } catch { std.json.Bad { .. } => { return .None } }
+                if head.len > buddyclip.protocol.MAX_PAYLOAD { return .None }
+                line = .Some(at + 1)
+            } else if b.len() > 65_536 { return .None }
+        }
+        if line is .Some(start) && b.len() >= start + head.len {
+            let body = std.bytes.Bytes.new()
+            body.push_bytes(b.view_range(start, start + head.len))
+            return .Some(Packet { head: move head, payload: std.bytes.Bytes.into_vec(move body) })
+        }
+        match (try std.sys.Net.recv_upto(fd, mut b, 1_048_576)) {
+            .Ok(n) => {
+                if n == 0 { return .None }
+                quiet = 0
+            }
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) || quiet >= patience_ms { return .None }
+                std.sys.Clock.sleep(std.time.millis(1))
+                quiet += 1
+            }
+        }
+    }
+}
+
+/// One request to the running service, or none when it isn't running.
+pub fn ask(path: str, move head: Head, payload: [u8]) -> Option<Packet> needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let fd = try { std.sys.Unix.connect(path)? } catch { std.sys.IoError { .. } => { return .None } }
+    defer std.sys.Net.close_quiet(move fd)
+    if !send(fd, move head, payload) { return .None }
+    receive(fd, 8_000)
+}

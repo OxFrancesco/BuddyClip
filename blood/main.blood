@@ -40,17 +40,142 @@ priv fn call(address: str, key_text: str, text: str) -> u8
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
-    let args = std.os.args()
-    if args.len() < 3 || args[0] != "call" {
-        std.sys.Stdio.eprintln("usage: buddyclip call ADDRESS PAIRING_KEY [TEXT]")
-        return 2
+priv fn phone(address: str, key_text: str) -> u8
+    needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Stdio }
+    fails { buddyclip.channel.Error, buddyclip.crypto.Error, buddyclip.protocol.Error, image.Error, std.Malformed, std.sys.IoError } {
+    let key = buddyclip.crypto.Key.parse(key_text)?
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.parse(address)?, .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let ok = buddyclip.phone.beam(fd, key)?
+    say(if ok { "landed" } else { "the computer could not take it" })
+    if ok { 0 } else { 1 }
+}
+
+const HELP: str = """
+    BuddyClip: one clipboard for all your devices, over Tailscale.
+
+      buddyclip daemon             run in the background (normally started by systemd)
+      buddyclip status             this device and the ones connected
+      buddyclip copy [TEXT]        copy TEXT, or what is piped in, on every device
+      buddyclip paste              print the newest item
+      buddyclip history            list recent items
+      buddyclip clear              forget them on every device
+      buddyclip beam [FILE] [--to NAME]
+                                   send a file, or the newest item, to one device
+      buddyclip demo               play the beam on this screen
+    """
+
+priv fn complain(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("buddyclip: $text")
+    1
+}
+
+/// Asks the running service and prints its answer.
+priv fn ask(move head: buddyclip.local.Head, payload: [u8]) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let got = buddyclip.local.ask(buddyclip.settings.socket_path(), move head, payload)
+    let .Some(p) = got else { return complain("the service isn't running. Start it with `systemctl --user start buddyclip`.") }
+    if !p.head.ok { return complain(p.head.text) }
+    if !p.payload.is_empty() { let _ = try std.sys.Stdio.write_out(p.payload) }
+    if !p.head.text.is_empty() { say(p.head.text.trim_end()) }
+    0
+}
+
+priv fn read_stdin() -> Vec<u8> needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut b) ?? 0) > 0 {}
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn mime_of(name: str) -> str {
+    let n = std.text.ascii_lower_str(name)
+    if n.ends_with(".png") { return "image/png" }
+    if n.ends_with(".jpg") || n.ends_with(".jpeg") { return "image/jpeg" }
+    "application/octet-stream"
+}
+
+priv fn base_name(path: str) -> str {
+    let start: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' { start = i + 1 } }
+    path[start..].clone()
+}
+
+pub bundle All = { buddyclip.service.Host }
+
+priv fn beam(args: Vec<str>) -> u8 needs { All } {
+    let file: str = ""
+    let to: str = ""
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--to" && i + 1 < args.len() {
+            to = args[i + 1].clone()
+            i += 1
+        } else { file = args[i].clone() }
+        i += 1
     }
-    let text = if args.len() > 3 { args[3].clone() } else { "" }
-    try { call(args[1], args[2], text)? } catch {
-        _ => {
-            std.sys.Stdio.eprintln("buddyclip: could not talk to ${args[1]}. Is it running and paired with the same key?")
-            1
+    if file.is_empty() {
+        let newest = buddyclip.local.ask(buddyclip.settings.socket_path(), buddyclip.local.Head { cmd: "paste" }, [])
+        let .Some(p) = newest else { return complain("the service isn't running.") }
+        if !p.head.ok { return complain(p.head.text) }
+        return ask(buddyclip.local.Head { cmd: "beam", mime: p.head.mime.clone(), to: move to }, p.payload)
+    }
+    let bytes = try { std.sys.Fs.read(file)? } catch { std.sys.IoError { .. } => { return complain("can't read $file") } }
+    if bytes.len() > buddyclip.protocol.MAX_PAYLOAD { return complain("$file is larger than 16 MB") }
+    ask(buddyclip.local.Head { cmd: "beam", mime: mime_of(file), file_name: .Some(base_name(file)), to: move to }, bytes)
+}
+
+priv fn daemon(folder: str) -> u8 needs { All } {
+    let settings = try { buddyclip.settings.load("$folder/config.toml")? } catch {
+        buddyclip.settings.Error.Missing => { return complain("not set up yet: there is no $folder/config.toml") }
+        buddyclip.settings.Error.Broken => { return complain("$folder/config.toml can't be read. Check master_key, device_id and port.") }
+    }
+    let program = std.sys.Fs.read_link("/proc/self/exe") ?? "buddyclip"
+    try {
+        buddyclip.service.run(move settings, folder, buddyclip.settings.socket_path(), program)?
+        0
+    } catch { e => complain("stopped: $e") }
+}
+
+/// Run by `wl-paste --watch` on every copy: reads the clipboard and hands it to the service.
+priv fn changed() -> u8 needs { All } {
+    let state = std.text.ascii_lower_str(std.sys.Env.var("CLIPBOARD_STATE") ?? "data")
+    if state == "nil" || state == "clear" { return 0 }
+    let folder = buddyclip.settings.folder()
+    let settings = try { buddyclip.settings.load("$folder/config.toml")? } catch { _ => { return 1 } }
+    if state == "sensitive" && settings.skip_sensitive { return 0 }
+    let .Some(c) = buddyclip.clipboard.read(settings.sync_images, settings.skip_sensitive) else { return 0 }
+    ask(buddyclip.local.Head { cmd: "changed", mime: c.mime.clone() }, c.payload)
+}
+
+pub fn main() -> u8 needs { buddyclip.service.System } { provide { buddyclip.overlay.Native } { dispatch() } }
+
+priv fn dispatch() -> u8 needs { All } {
+    let args = std.os.args()
+    let cmd = if args.is_empty() { "help" } else { args[0].clone() }
+    // The systemd unit written by 0.1.x runs `buddyclip --config FILE daemon`.
+    if cmd == "--config" && args.len() == 3 && args[2] == "daemon" {
+        return daemon(std.path.parent(args[1]) ?? ".")
+    }
+    if cmd == "daemon" { return daemon(buddyclip.settings.folder()) }
+    if cmd == "changed" { return changed() }
+    if cmd == "beam" { return beam(args) }
+    if cmd == "status" || cmd == "paste" || cmd == "history" || cmd == "clear" || cmd == "demo" {
+        return ask(buddyclip.local.Head { cmd: move cmd }, [])
+    }
+    if cmd == "copy" {
+        let payload: Vec<u8> = if args.len() > 1 { std.bytes.of_str(std.text.join(args.slice(1, args.len()), " ")) } else { read_stdin() }
+        if payload.is_empty() { return complain("nothing to copy") }
+        return ask(buddyclip.local.Head { cmd: "copy", mime: buddyclip.protocol.TEXT }, payload)
+    }
+    // For testing.
+    if cmd == "frames" && args.len() == 2 {
+        return try { buddyclip.frames.write_all(args[1])?; 0 } catch { _ => 1 }
+    }
+    if (cmd == "call" || cmd == "phone") && args.len() >= 3 {
+        let text = if args.len() > 3 { args[3].clone() } else { "" }
+        return try { if cmd == "call" { call(args[1], args[2], text)? } else { phone(args[1], args[2])? } } catch {
+            _ => complain("could not talk to ${args[1]}. Is it running and paired with the same key?")
         }
     }
+    say(HELP.trim_end())
+    if cmd == "help" || cmd == "--help" { 0 } else { 2 }
 }

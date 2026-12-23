@@ -113,7 +113,19 @@ pub struct Node {
     priv ready: Vec<std.sys.PollEvent> = []
     priv next_token: u64 = 2
     priv check_address_ms: u64 = 0
+    /// Tokens of the host's own descriptors that became readable.
+    priv host_ready: Vec<u64> = []
 }
+
+/// Tokens at or above this belong to the host.
+pub const HOST_TOKEN: u64 = 9_223_372_036_854_775_808
+
+/// Also wait for the host's descriptor `fd`. When it can be read, `take_ready` returns `token`.
+pub fn Node.watch(mut n: Node, fd: i32, token: u64) needs { std.sys.Poll } fails { std.sys.IoError } requires token >= HOST_TOKEN {
+    std.sys.Poll.register(mut n.poll, fd, std.sys.Token { raw: token }, std.sys.Interest.of(.Readable))?
+}
+
+pub fn Node.take_ready(mut n: Node) -> Vec<u64> { std.mem.replace(mut n.host_ready, []) }
 
 /// Whether `ip` belongs to Tailscale (100.64.0.0/10). Nothing else is ever dialled or accepted.
 pub fn is_tailnet(ip: std.sys.Ipv4Addr) -> bool { (ip.bits() >> 22) == 401 }
@@ -230,6 +242,10 @@ pub fn Node.step(mut n: Node, timeout_ms: u64) needs { Host } fails { std.sys.Io
         if e.token == std.sys.WAKE_TOKEN { continue }
         if e.token.raw == LISTENER {
             accept_all(mut n, after)
+            continue
+        }
+        if e.token.raw >= HOST_TOKEN {
+            n.host_ready.push(e.token.raw)
             continue
         }
         let at = index_of(n, e.token.raw)

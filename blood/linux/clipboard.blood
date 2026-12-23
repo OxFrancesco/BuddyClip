@@ -1,0 +1,77 @@
+/// The Linux clipboard, through wl-clipboard.
+namespace buddyclip.clipboard
+
+/// Password managers mark what they copy with one of these. It is never read or sent.
+const SENSITIVE: [str; 5] = [
+    "x-kde-passwordmanagerhint",
+    "application/x-keepassxc-secret",
+    "application/x-bitwarden-secret",
+    "application/x-1password-secret",
+    "org.freedesktop.portal.clipboard.sensitive",
+]
+const PLAIN: [str; 3] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"]
+const IMAGES: [str; 3] = ["image/png", "image/jpeg", "image/jpg"]
+
+pub struct Content { pub mime: str, pub payload: Vec<u8> }
+
+priv fn run(program: str, args: Vec<str>, limit: u64) -> Option<Vec<u8>> needs { std.sys.Process } {
+    let c = std.sys.command(program)
+    for a in args { std.sys.arg(mut c, a) }
+    c.timeout_ns = 4_000_000_000
+    try {
+        let out = std.sys.run_bytes(c, limit)?
+        if out.truncated || !(out.status is .Code(0)) { return .None }
+        .Some(out.stdout.clone())
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Reads what is on the clipboard, or none when it is empty, private or of no use elsewhere.
+pub fn read(images: bool, skip_sensitive: bool) -> Option<Content> needs { std.sys.Process } {
+    let .Some(raw) = run("wl-paste", ["--list-types"], 65_536) else { return .None }
+    let types = std.text.from_utf8_lossy(raw).lines()
+    if skip_sensitive {
+        for t in types {
+            for s in SENSITIVE {
+                if std.text.ascii_lower_str(t.trim()) == s { return .None }
+            }
+        }
+    }
+    let wanted: Vec<str> = []
+    for p in PLAIN { wanted.push(p.clone()) }
+    if images { for p in IMAGES { wanted.push(p.clone()) } }
+    for w in wanted {
+        for t in types {
+            if std.text.ascii_lower_str(t.trim()) != std.text.ascii_lower_str(w) { continue }
+            let .Some(payload) = run("wl-paste", ["--no-newline", "--type", t.trim()], buddyclip.protocol.MAX_PAYLOAD + 1) else { return .None }
+            if payload.is_empty() || payload.len() > buddyclip.protocol.MAX_PAYLOAD { return .None }
+            return .Some(Content { mime: buddyclip.protocol.normal_mime(w), payload: move payload })
+        }
+    }
+    .None
+}
+
+pub fn write(mime: str, payload: [u8]) -> bool needs { std.sys.Process } {
+    let c = std.sys.command("wl-copy")
+    std.sys.arg(mut c, "--type")
+    std.sys.arg(mut c, mime)
+    // wl-copy stays behind to serve pastes. Captured output would wait for it forever.
+    c.stdout = .Null
+    c.stderr = .Null
+    c.timeout_ns = 3_000_000_000
+    try {
+        let child = std.sys.spawn_stdin(c)?
+        let wrote = try child.write_all(payload)
+        child.close_stdin()
+        let done = try child.close_exit()
+        wrote.is_ok() && done.is_ok()
+    } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn notify(title: str, body: str) needs { std.sys.Process } {
+    let _ = run("notify-send", ["-a", "BuddyClip", "-t", "2500", "-i", "edit-paste", "--", title.clone(), body.clone()], 1024)
+}
+
+pub fn prefers_light() -> bool needs { std.sys.Process } {
+    let .Some(out) = run("gsettings", ["get", "org.gnome.desktop.interface", "color-scheme"], 256) else { return false }
+    std.text.from_utf8_lossy(out).contains("light")
+}

@@ -1,0 +1,314 @@
+/// A see-through, click-through layer over the whole screen, drawn while something is beamed.
+///
+/// Speaks the Wayland protocol straight over its socket, so it needs no graphics libraries.
+/// It exists only during a beam: nothing stays connected or allocated in between.
+namespace buddyclip.overlay
+
+pub bundle Host = { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Clock, std.os.Libc, Native }
+
+pub extern service Native {
+    priv fn memfd(size: u64) -> i32 = "bc_memfd"
+    priv fn send_fd(sock: i32, fd: i32, bytes: [u8]) -> i64 = "bc_send_fd"
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error { NoWayland, Unsupported, Lost }
+
+const DISPLAY: u32 = 1
+
+@derive(Copy)
+priv struct Buffer { id: u32 = 0, busy: bool = false, stale_from: u64 = 0, stale_to: u64 = 0 }
+
+pub struct Overlay {
+    priv sock: i32
+    priv memory: i32 = -1
+    priv next: u32 = 2
+    priv out: std.bytes.Bytes
+    priv inbox: std.bytes.Bytes
+    priv registry: u32 = 0
+    priv compositor: u32 = 0
+    priv shm: u32 = 0
+    priv shell: u32 = 0
+    priv outputs: Vec<u32> = []
+    priv scale: u64 = 1
+    priv surface: u32 = 0
+    priv layer: u32 = 0
+    priv sync: u32 = 0
+    priv synced: bool = false
+    priv buffers: [Buffer; 2] = [Buffer {}, Buffer {}]
+    priv canvas: buddyclip.paint.Canvas
+    /// The compositor asked for the next frame.
+    priv wants_frame: bool = false
+    priv callback: u32 = 0
+    priv lost: bool = false
+}
+
+priv fn new_id(mut o: Overlay) -> u32 {
+    let id = o.next
+    o.next += 1
+    id
+}
+
+priv fn head(mut o: Overlay, object: u32, op: u32, args: u32) {
+    o.out.push_u32_le(object)
+    o.out.push_u32_le(((8 + args * 4) << 16) | op)
+}
+
+priv fn request(mut o: Overlay, object: u32, op: u32, args: [u32]) {
+    head(mut o, object, op, args.len.to_u32())
+    for a in args { o.out.push_u32_le(a) }
+}
+
+priv fn words(text: str) -> u32 { ((text.len() + 4) / 4).to_u32() }
+
+/// A string as Wayland wants it: length with the final zero, padded to four bytes.
+priv fn push_text(mut o: Overlay, text: str) {
+    o.out.push_u32_le((text.len() + 1).to_u32())
+    o.out.push_str(text)
+    for _ in 0..words(text).to_u64() * 4 - text.len() { o.out.push_byte(0) }
+}
+
+priv fn send(mut o: Overlay) needs { std.sys.Net } {
+    if o.out.len() == 0 || o.lost { return }
+    let fd = std.os.from_raw(o.sock)
+    if (try std.sys.Net.send(fd, o.out)).is_err() { o.lost = true }
+    let _ = std.os.into_raw(move fd)
+    o.out.clear()
+}
+
+priv fn bind(mut o: Overlay, name: u32, interface: str, version: u32) -> u32 {
+    let id = new_id(mut o)
+    head(mut o, o.registry, 0, 4 + words(interface))
+    o.out.push_u32_le(name)
+    push_text(mut o, interface)
+    o.out.push_u32_le(version)
+    o.out.push_u32_le(id)
+    id
+}
+
+priv fn word(b: std.bytes.Bytes, at: u64) -> u32 {
+    let v = b.view_range(at, at + 4)
+    v[0].to_u32() | (v[1].to_u32() << 8) | (v[2].to_u32() << 16) | (v[3].to_u32() << 24)
+}
+
+priv fn on_event(mut o: Overlay, object: u32, op: u32, at: u64, end: u64) {
+    if object == DISPLAY && op == 0 {
+        o.lost = true
+    } else if object == o.registry && op == 0 && end - at >= 12 {
+        let name = word(o.inbox, at)
+        let len = word(o.inbox, at + 4).to_u64()
+        if len == 0 || at + 8 + len > end { return }
+        let interface = std.text.from_utf8_lossy(o.inbox.view_range(at + 8, at + 7 + len))
+        if interface == "wl_compositor" { o.compositor = bind(mut o, name, interface, 4) }
+        if interface == "wl_shm" { o.shm = bind(mut o, name, interface, 1) }
+        if interface == "zwlr_layer_shell_v1" { o.shell = bind(mut o, name, interface, 1) }
+        if interface == "wl_output" {
+            let id = bind(mut o, name, interface, 2)
+            o.outputs.push(id)
+        }
+    } else if object == o.sync && op == 0 {
+        o.synced = true
+    } else if object == o.callback && op == 0 && o.callback != 0 {
+        o.wants_frame = true
+    } else if object == o.layer && o.layer != 0 {
+        if op == 0 && end - at >= 12 {
+            let serial = word(o.inbox, at)
+            let w = word(o.inbox, at + 4).to_u64()
+            let h = word(o.inbox, at + 8).to_u64()
+            let layer = o.layer
+            request(mut o, layer, 6, [serial])
+            if w > 0 && h > 0 && o.canvas.w == 0 { o.canvas = buddyclip.paint.Canvas.new(w * o.scale, h * o.scale, o.scale) }
+        }
+        if op == 1 { o.lost = true }
+    } else if op == 0 && (object == o.buffers[0].id || object == o.buffers[1].id) {
+        let i: u64 = if object == o.buffers[0].id { 0 } else { 1 }
+        o.buffers[i].busy = false
+    } else if op == 3 && o.outputs.contains(object) && end - at >= 4 {
+        o.scale = std.num.max(o.scale, word(o.inbox, at).to_u64())
+    }
+}
+
+/// Reads whatever the compositor sent. Returns false when there was nothing.
+priv fn receive(mut o: Overlay) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(o.sock)
+    let got = try std.sys.Net.recv_upto(fd, mut o.inbox, 65_536)
+    let _ = std.os.into_raw(move fd)
+    let any = match got {
+        .Ok(n) => {
+            if n == 0 { o.lost = true }
+            n > 0
+        }
+        .Err(e) => {
+            if !(e.kind is .WouldBlock) { o.lost = true }
+            false
+        }
+    }
+    let at: u64 = 0
+    while o.inbox.len() - at >= 8 {
+        let size = (word(o.inbox, at + 4) >> 16).to_u64()
+        if size < 8 { o.lost = true; break }
+        if o.inbox.len() - at < size { break }
+        let object = word(o.inbox, at)
+        let op = word(o.inbox, at + 4) & 0xffff
+        on_event(mut o, object, op, at + 8, at + size)
+        at += size
+    }
+    o.inbox.consume(at)
+    any
+}
+
+/// Waits until the compositor has answered everything sent so far.
+priv fn round_trip(mut o: Overlay) needs { std.sys.Net } fails { Error } {
+    o.synced = false
+    o.sync = new_id(mut o)
+    let id = o.sync
+    request(mut o, DISPLAY, 0, [id])
+    send(mut o)
+    while !o.synced {
+        let _ = receive(mut o)
+        if o.lost { fail .Lost }
+    }
+}
+
+pub fn Overlay.open() -> Overlay needs { Host } fails { Error } {
+    let dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    let name = std.sys.Env.var("WAYLAND_DISPLAY") ?? ""
+    if name.is_empty() { fail .NoWayland }
+    let path = if name.starts_with("/") { name.clone() } else { "$dir/$name" }
+    let fd = try { std.sys.Unix.connect(path)? } catch { _ => { fail .NoWayland } }
+    let o = Overlay {
+        sock: std.os.into_raw(move fd),
+        out: std.bytes.Bytes.new(),
+        inbox: std.bytes.Bytes.new(),
+        canvas: buddyclip.paint.Canvas.new(0, 0, 1),
+    }
+    try { start(mut o)? } catch { e => {
+        o.close()
+        fail e
+    } }
+    o
+}
+
+priv fn start(mut o: Overlay) needs { Host } fails { Error } {
+    o.registry = new_id(mut o)
+    let registry = o.registry
+    request(mut o, DISPLAY, 1, [registry])
+    round_trip(mut o)? // the list of what the compositor offers
+    round_trip(mut o)? // the scale of each screen
+    if o.compositor == 0 || o.shm == 0 || o.shell == 0 { fail .Unsupported }
+
+    let surface = new_id(mut o)
+    let clicks = new_id(mut o)
+    let layer = new_id(mut o)
+    let compositor = o.compositor
+    let shell = o.shell
+    o.surface = surface
+    o.layer = layer
+    request(mut o, compositor, 0, [surface])
+    request(mut o, compositor, 1, [clicks])
+    request(mut o, surface, 5, [clicks]) // an empty input region: clicks go to what is below
+    request(mut o, clicks, 0, [])
+    request(mut o, surface, 8, [o.scale.to_u32()])
+    head(mut o, shell, 0, 5 + words("buddyclip"))
+    o.out.push_u32_le(layer)
+    o.out.push_u32_le(surface)
+    o.out.push_u32_le(0) // the screen in use
+    o.out.push_u32_le(3) // above everything
+    push_text(mut o, "buddyclip")
+    request(mut o, layer, 0, [0, 0])
+    request(mut o, layer, 1, [15]) // stretched between all four edges
+    request(mut o, layer, 2, [std.u32.MAX]) // over the panels too
+    request(mut o, surface, 6, [])
+    round_trip(mut o)?
+    while o.canvas.w == 0 {
+        let _ = receive(mut o)
+        if o.lost { fail .Lost }
+    }
+
+    let stride = o.canvas.w * 4
+    let size = stride * o.canvas.h
+    o.memory = Native.memfd(size * 2)
+    if o.memory < 0 { fail .Lost }
+    send(mut o)
+    let pool = new_id(mut o)
+    let shm = o.shm
+    request(mut o, shm, 0, [pool, (size * 2).to_u32()])
+    if Native.send_fd(o.sock, o.memory, o.out) != o.out.len().to_i64() { fail .Lost }
+    o.out.clear()
+    for i in 0..2u64 {
+        let id = new_id(mut o)
+        o.buffers[i] = Buffer { id }
+        request(mut o, pool, 0, [id, (size * i).to_u32(), o.canvas.w.to_u32(), o.canvas.h.to_u32(), stride.to_u32(), 0])
+    }
+    request(mut o, pool, 1, [])
+    send(mut o)
+    let sock = std.os.from_raw(o.sock)
+    let ok = (try std.sys.Net.set_nonblocking(sock, true)).is_ok()
+    let _ = std.os.into_raw(move sock)
+    if !ok { fail .Lost }
+    o.wants_frame = true
+}
+
+pub fn Overlay.scale(o: Overlay) -> u64 { o.scale }
+pub fn Overlay.aspect(o: Overlay) -> f32 { o.canvas.w.to_f32() / std.num.max(o.canvas.h, 1).to_f32() }
+
+/// Whether the screen can take another frame now.
+pub fn Overlay.ready(mut o: Overlay) -> bool needs { Host } {
+    while receive(mut o) {}
+    send(mut o)
+    !o.lost && o.wants_frame && (!o.buffers[0].busy || !o.buffers[1].busy)
+}
+
+pub fn Overlay.is_lost(o: Overlay) -> bool { o.lost }
+
+pub fn Overlay.show(mut o: Overlay, f: buddyclip.beam.Frame, theme: buddyclip.beam.Theme, item: Option<buddyclip.paint.Picture>) needs { Host } {
+    let rows = o.canvas.draw(f, theme, item)
+    for k in 0..2u64 {
+        if rows.to == rows.from { break }
+        let b = o.buffers[k]
+        let fresh = b.stale_to == b.stale_from
+        o.buffers[k].stale_from = if fresh { rows.from } else { std.num.min(b.stale_from, rows.from) }
+        o.buffers[k].stale_to = if fresh { rows.to } else { std.num.max(b.stale_to, rows.to) }
+    }
+    let i: u64 = if o.buffers[0].busy { 1 } else { 0 }
+    let b = o.buffers[i]
+    let stride = o.canvas.w * 4
+    if b.stale_to > b.stale_from {
+        let memory = std.os.from_raw(o.memory)
+        let at = b.stale_from * stride
+        let end = b.stale_to * stride
+        let base = i * stride * o.canvas.h
+        let done = at
+        while done < end {
+            let went = std.os.Fd.pwrite(memory, o.canvas.pixels.view_of()[done..end], base + done) ?? 0
+            if went == 0 { o.lost = true; break }
+            done += went
+        }
+        let _ = std.os.into_raw(move memory)
+    }
+    o.buffers[i] = Buffer { id: b.id, busy: true }
+    let callback = new_id(mut o)
+    let surface = o.surface
+    o.callback = callback
+    o.wants_frame = false
+    request(mut o, surface, 1, [b.id, 0, 0])
+    request(mut o, surface, 9, [0, rows.from.to_u32(), o.canvas.w.to_u32(), (rows.to - rows.from).to_u32()])
+    request(mut o, surface, 3, [callback])
+    request(mut o, surface, 6, [])
+    send(mut o)
+}
+
+pub fn Overlay.close(mut o: Overlay) needs { std.sys.Net } {
+    // Hanging up removes the surface and everything else we made.
+    if o.sock >= 0 {
+        let fd = std.os.from_raw(o.sock)
+        std.sys.Net.close_quiet(move fd)
+    }
+    if o.memory >= 0 {
+        let fd = std.os.from_raw(o.memory)
+        std.sys.Net.close_quiet(move fd)
+    }
+    o.sock = -1
+    o.memory = -1
+    o.lost = true
+}

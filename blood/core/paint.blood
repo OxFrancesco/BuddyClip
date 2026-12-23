@@ -1,0 +1,258 @@
+/// Draws a beam frame into pixels, for screens where BuddyClip paints its own overlay.
+namespace buddyclip.paint
+
+/// A picture in straight RGBA.
+pub struct Picture {
+    pub w: u64
+    pub h: u64
+    pub rgba: Vec<u8>
+}
+
+/// A whole screen of premultiplied BGRA, the byte order Wayland calls ARGB8888.
+pub struct Canvas {
+    pub w: u64
+    pub h: u64
+    /// Pixels per density-independent pixel.
+    pub scale: u64
+    pub pixels: Vec<u8>
+    /// Rows drawn last time, to be wiped before the next frame.
+    priv from: u64 = 0
+    priv to: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct Rows { pub from: u64, pub to: u64 }
+
+pub fn Canvas.new(w: u64, h: u64, scale: u64) -> Canvas {
+    let b = std.bytes.Bytes.with_capacity(w * h * 4)
+    let row: Vec<u8> = []
+    for _ in 0..w * 4 { row.push(0) }
+    for _ in 0..h { b.push_bytes(row) }
+    Canvas { w, h, scale, pixels: std.bytes.Bytes.into_vec(move b) }
+}
+
+priv fn to_u(x: f32) -> u64 { if x <= 0.0 { 0 } else { x.to_u64() } }
+
+priv fn put(mut c: Canvas, x: u64, y: u64, rgb: u32, alpha: f32) {
+    if x >= c.w || y >= c.h || alpha <= 0.0 { return }
+    let a = if alpha > 1.0 { 1.0 } else { alpha }
+    let at = (y * c.w + x) * 4
+    let keep = 1.0 - a
+    let r = ((rgb >> 16) & 255).to_f32()
+    let g = ((rgb >> 8) & 255).to_f32()
+    let b = (rgb & 255).to_f32()
+    c.pixels[at] = (b * a + c.pixels[at].to_f32() * keep).to_u8()
+    c.pixels[at + 1] = (g * a + c.pixels[at + 1].to_f32() * keep).to_u8()
+    c.pixels[at + 2] = (r * a + c.pixels[at + 2].to_f32() * keep).to_u8()
+    c.pixels[at + 3] = (255.0 * a + c.pixels[at + 3].to_f32() * keep).to_u8()
+}
+
+priv fn wipe(mut c: Canvas) {
+    if c.to > c.from { std.slice.fill(mut c.pixels.slice_mut(c.from * c.w * 4, c.to * c.w * 4), 0) }
+}
+
+priv fn cover_rows(mut c: Canvas, from: f32, to: f32) {
+    let a = to_u(from)
+    let b = std.num.min(to_u(to + 1.0), c.h)
+    if a >= b { return }
+    if c.to == c.from {
+        c.from = a
+        c.to = b
+    } else {
+        c.from = std.num.min(c.from, a)
+        c.to = std.num.max(c.to, b)
+    }
+}
+
+/// Fills one dither cell with a solid colour. Runs up to a hundred thousand times a frame.
+@inline
+priv fn fill_cell(mut c: Canvas, cx: u64, cy: u64, size: u64, rgb: u32) {
+    let x0 = cx * size
+    let y0 = cy * size
+    let x1 = std.num.min(x0 + size, c.w)
+    let y1 = std.num.min(y0 + size, c.h)
+    let word: [u8; 4] = [(rgb & 255).to_u8(), ((rgb >> 8) & 255).to_u8(), ((rgb >> 16) & 255).to_u8(), 255]
+    for y in y0..y1 {
+        let at = (y * c.w + x0) * 4
+        for x in 0..x1 - x0 {
+            for k in 0..4u64 { c.pixels[at + x * 4 + k] = word[k] }
+        }
+    }
+}
+
+priv fn glow(mut c: Canvas, f: buddyclip.beam.Frame, theme: buddyclip.beam.Theme) {
+    if f.intensity <= 0.0 { return }
+    let w = c.w.to_f32()
+    let h = c.h.to_f32()
+    let size = (buddyclip.beam.CELL.to_u64()) * c.scale
+    let s = size.to_f32()
+    let r = f.radius * std.num.max(w, h)
+    let gx = f.glow_x * w
+    let gy = f.glow_y * h
+    cover_rows(mut c, gy - r - s, gy + r + s)
+    let x0 = to_u((gx - r) / s)
+    let x1 = std.num.min(to_u((gx + r) / s) + 1, (c.w + size - 1) / size)
+    let y0 = to_u((gy - r) / s)
+    let y1 = std.num.min(to_u((gy + r) / s) + 1, (c.h + size - 1) / size)
+    for cy in y0..y1 {
+        let dy = (cy.to_f32() + 0.5) * s - gy
+        for cx in x0..x1 {
+            let dx = (cx.to_f32() + 0.5) * s - gx
+            let t = (dx * dx + dy * dy).sqrt() / r
+            let lit = buddyclip.beam.glow_cell(cx.to_u32(), cy.to_u32(), t, f)
+            if lit is .Some(ink) { fill_cell(mut c, cx, cy, size, theme.color(ink)) }
+        }
+    }
+}
+
+/// Draws the picture centred on (x, y), leaving out the cells `cover` doesn't reach.
+priv fn stamp(mut c: Canvas, p: Picture, x: f32, y: f32, zoom: f32, cover: f32) {
+    if cover <= 0.01 || p.w == 0 || p.h == 0 { return }
+    let pw = p.w.to_f32() * zoom
+    let ph = p.h.to_f32() * zoom
+    let left = x - pw / 2.0
+    let top = y - ph / 2.0
+    cover_rows(mut c, top - 1.0, top + ph + 1.0)
+    let cell = (buddyclip.beam.CELL.to_u64()) * c.scale
+    let y1 = std.num.min(to_u(top + ph), c.h)
+    let x1 = std.num.min(to_u(left + pw), c.w)
+    // Rounded like every other corner in the design system.
+    let radius = std.num.min(10.0 * c.scale.to_f32() * zoom, std.num.min(pw, ph) / 2.0)
+    for py in to_u(top)..y1 {
+        let v = to_u((py.to_f32() - top) / zoom)
+        for px in to_u(left)..x1 {
+            let u = to_u((px.to_f32() - left) / zoom)
+            if u >= p.w || v >= p.h { continue }
+            if cover < 0.99 && cover <= buddyclip.beam.bayer((px / cell).to_u32(), (py / cell).to_u32()) { continue }
+            let edge = box_cover(px.to_f32() + 0.5 - x, py.to_f32() + 0.5 - y, pw / 2.0, ph / 2.0, radius)
+            let at = (v * p.w + u) * 4
+            let rgb = (p.rgba[at].to_u32() << 16) | (p.rgba[at + 1].to_u32() << 8) | p.rgba[at + 2].to_u32()
+            put(mut c, px, py, rgb, edge * p.rgba[at + 3].to_f32() / 255.0)
+        }
+    }
+}
+
+/// How much of a pixel a rounded box covers, 0..1. (x, y) is from the box's centre.
+priv fn box_cover(x: f32, y: f32, half_w: f32, half_h: f32, r: f32) -> f32 {
+    let qx = x.abs() - half_w + r
+    let qy = y.abs() - half_h + r
+    let ox = std.num.max(qx, 0.0)
+    let oy = std.num.max(qy, 0.0)
+    let d = (ox * ox + oy * oy).sqrt() + std.num.min(std.num.max(qx, qy), 0.0) - r
+    std.num.clamp(0.5 - d, 0.0, 1.0)
+}
+
+priv fn line_cover(x: f32, y: f32, ax: f32, ay: f32, bx: f32, by: f32, half: f32) -> f32 {
+    let vx = bx - ax
+    let vy = by - ay
+    let len2 = std.num.max(vx * vx + vy * vy, 0.0001)
+    let t = std.num.clamp(((x - ax) * vx + (y - ay) * vy) / len2, 0.0, 1.0)
+    let dx = x - ax - vx * t
+    let dy = y - ay - vy * t
+    std.num.clamp(half + 0.5 - (dx * dx + dy * dy).sqrt(), 0.0, 1.0)
+}
+
+/// The pill the item lands in, with a check mark that draws itself.
+priv fn pill(mut c: Canvas, f: buddyclip.beam.Frame, theme: buddyclip.beam.Theme) {
+    if f.pill <= 0.0 { return }
+    let s = c.scale.to_f32()
+    let cx = c.w.to_f32() / 2.0
+    let cy = 26.0 * s
+    let hw = (18.0 + 26.0 * f.pill) * s
+    let hh = 16.0 * s
+    cover_rows(mut c, cy - hh - s, cy + hh + s)
+    let k = f.check
+    let half = 1.0 * s
+    for py in to_u(cy - hh - 1.0)..to_u(cy + hh + 2.0) {
+        let y = py.to_f32() + 0.5 - cy
+        for px in to_u(cx - hw - 1.0)..to_u(cx + hw + 2.0) {
+            let x = px.to_f32() + 0.5 - cx
+            let body = box_cover(x, y, hw, hh, hh)
+            if body <= 0.0 { continue }
+            put(mut c, px, py, theme.outline, body * f.pill)
+            put(mut c, px, py, theme.pill, box_cover(x, y, hw - s, hh - s, hh - s) * f.pill)
+            if k <= 0.0 { continue }
+            let mark: f32 = if f.failed {
+                let one = line_cover(x, y, -4.5 * s, -4.5 * s, (-4.5 + 9.0 * k) * s, (-4.5 + 9.0 * k) * s, half)
+                let two = line_cover(x, y, 4.5 * s, -4.5 * s, (4.5 - 9.0 * k) * s, (-4.5 + 9.0 * k) * s, half)
+                std.num.max(one, two)
+            } else {
+                let a = std.num.min(k / 0.4, 1.0)
+                let b = std.num.max((k - 0.4) / 0.6, 0.0)
+                let short = line_cover(x, y, -6.0 * s, 0.0, (-6.0 + 4.0 * a) * s, 4.0 * a * s, half)
+                let long = if b > 0.0 { line_cover(x, y, -2.0 * s, 4.0 * s, (-2.0 + 8.0 * b) * s, (4.0 - 9.0 * b) * s, half) } else { 0.0 }
+                std.num.max(short, long)
+            }
+            put(mut c, px, py, if f.failed { theme.coral } else { theme.on_pill }, mark * f.pill)
+        }
+    }
+}
+
+/// Draws one frame and returns the rows that changed since the last one.
+pub fn Canvas.draw(mut c: Canvas, f: buddyclip.beam.Frame, theme: buddyclip.beam.Theme, item: Option<Picture>) -> Rows {
+    let old = Rows { from: c.from, to: c.to }
+    wipe(mut c)
+    c.from = 0
+    c.to = 0
+    glow(mut c, f, theme)
+    pill(mut c, f, theme)
+    if item is .Some(p) {
+        let w = c.w.to_f32()
+        let h = c.h.to_f32()
+        let tx = f.trail_x * w
+        let ty = f.trail_y * h
+        let fast = std.num.min((tx * tx + ty * ty).sqrt() / (w * 0.03), 1.0)
+        for i in 0..5u64 {
+            let back = (5 - i).to_f32() / 5.0
+            stamp(mut c, p, f.item_x * w - tx * back * 1.6, f.item_y * h - ty * back * 1.6, f.item_scale, f.item_cover * (1.0 - back) * 0.5 * fast)
+        }
+        stamp(mut c, p, f.item_x * w, f.item_y * h, f.item_scale, f.item_cover)
+    }
+    if old.to == old.from { return Rows { from: c.from, to: c.to } }
+    if c.to == c.from { return old }
+    Rows { from: std.num.min(old.from, c.from), to: std.num.max(old.to, c.to) }
+}
+
+/// A thumbnail sent by another device, fitted inside `side` pixels.
+pub fn Picture.decode(b64: str, side: u64) -> Option<Picture> {
+    try {
+        let bytes = std.enc.base64_decode_vec(b64, .Standard)?
+        let src = image.decode(bytes, image.Caps.default())?
+        let w = src.w.to_u64()
+        let h = src.h.to_u64()
+        let long = std.num.max(std.num.max(w, h), 1)
+        let out = image.resample(src, std.num.max(w * side / long, 1).to_u32(), std.num.max(h * side / long, 1).to_u32(), .Lanczos)?
+        .Some(Picture { w: out.w.to_u64(), h: out.h.to_u64(), rgba: out.pixels.clone() })
+    } catch { _ => .None }
+}
+
+/// A plain card with text lines, for items that have no picture.
+pub fn Picture.card(theme: buddyclip.beam.Theme, scale: u64) -> Picture {
+    let w = 132 * scale
+    let h = 84 * scale
+    let rgba: Vec<u8> = Vec.with_capacity(w * h * 4)
+    for y in 0..h {
+        for x in 0..w {
+            let row = y / (14 * scale)
+            let inside = row >= 1 && row <= 4 && (y % (14 * scale)) < 5 * scale && x > 14 * scale && x < (118 - (row * 17) % 40) * scale
+            let c = if inside { theme.rim } else { theme.pill }
+            rgba.push(((c >> 16) & 255).to_u8())
+            rgba.push(((c >> 8) & 255).to_u8())
+            rgba.push((c & 255).to_u8())
+            rgba.push(255)
+        }
+    }
+    Picture { w, h, rgba: move rgba }
+}
+
+/// Blends the canvas over a flat colour and encodes it, to look at frames without a screen.
+pub fn Canvas.png(c: Canvas, backdrop: u32) -> Vec<u8> fails { image.Error } {
+    let rgba: Vec<u8> = Vec.with_capacity(c.w * c.h * 4)
+    let back: [u32; 3] = [(backdrop >> 16) & 255, (backdrop >> 8) & 255, backdrop & 255]
+    for i in 0..c.w * c.h {
+        let a = 255 - c.pixels[i * 4 + 3].to_u32()
+        for k in 0..3u64 { rgba.push((c.pixels[i * 4 + 2 - k].to_u32() + back[k] * a / 255).to_u8()) }
+        rgba.push(255)
+    }
+    image.png_encode(image.Image { w: c.w.to_u32(), h: c.h.to_u32(), pixels: move rgba })?
+}

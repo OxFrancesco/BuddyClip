@@ -1,0 +1,382 @@
+/// The background service: watches the clipboard, keeps devices in sync, and plays the beam.
+namespace buddyclip.service
+
+const LOCAL: u64 = buddyclip.node.HOST_TOKEN
+const STOP: u64 = buddyclip.node.HOST_TOKEN + 1
+/// The clipboard watcher reports what was already there when it starts. That isn't a new copy.
+const SETTLE_MS: u64 = 1_500
+
+/// What the operating system provides.
+pub bundle System = { buddyclip.node.Host, std.sys.Unix, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Signals }
+pub bundle Host = { System, buddyclip.overlay.Native }
+
+priv struct Running {
+    node: buddyclip.node.Node
+    settings: buddyclip.settings.Settings
+    folder: str
+    cleared_ms: u64
+    started_ms: u64
+    has_desktop: bool
+    /// Hash of what we last put on the clipboard or read from it, so our own writes don't echo.
+    on_clipboard: str = ""
+    scene: buddyclip.beam.Scene
+    overlay: Option<buddyclip.overlay.Overlay> = .None
+    overlay_failed: bool = false
+    item: Option<buddyclip.paint.Picture> = .None
+    thumb: str = ""
+    theme: buddyclip.beam.Theme = buddyclip.beam.GRAPHITE
+    sent: u64 = 0
+    received: u64 = 0
+    /// When `buddyclip demo` started, or -1.
+    demo: f64 = -1.0
+}
+
+priv fn log(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+
+priv fn seconds() -> f64 needs { std.sys.Clock } { std.sys.Clock.now().to_f64() / 1_000_000_000.0 }
+
+priv fn new_clip_id() -> str needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(16) ?? []
+    std.enc.base64_str(raw, .UrlNoPad)
+}
+
+priv fn save(r: Running) needs { std.sys.Fs } {
+    buddyclip.settings.save_learned(r.folder, buddyclip.settings.Learned { known: r.node.known(), cleared_ms: r.cleared_ms })
+}
+
+/// Shares something copied on this computer.
+priv fn copied_here(mut r: Running, mime: str, move payload: Vec<u8>) needs { Host } {
+    let hash = buddyclip.protocol.content_hash(buddyclip.protocol.normal_mime(mime), payload)
+    if hash == r.on_clipboard { return }
+    r.on_clipboard = hash.clone()
+    let now = buddyclip.channel.now_ms()
+    if now < r.started_ms + SETTLE_MS { return }
+    try {
+        let clip = buddyclip.protocol.Clip.new(new_clip_id(), now, r.settings.device_id, r.settings.device_name, mime, move payload)?
+        if r.node.share(clip) { r.sent += 1 }
+    } catch { e => log("not shared: $e") }
+}
+
+/// Where a received file goes. Never overwrites: `photo.pdf`, then `photo (2).pdf`.
+priv fn free_path(dir: str, name: str) -> str needs { std.sys.Fs } {
+    let dot = name.len()
+    for i in 1..name.len() {
+        if name.byte(i) == '.' { dot = i }
+    }
+    let stem: view str = name[..dot]
+    let ending: view str = name[dot..]
+    for i in 1..1000u64 {
+        let path = if i == 1 { "$dir/$name" } else { "$dir/$stem ($i)$ending" }
+        if !(std.sys.Fs.exists(path) ?? true) { return path }
+    }
+    "$dir/${buddyclip.protocol.safe_file_name("buddyclip-$name")}"
+}
+
+priv fn file_uri(path: str) -> str {
+    let out: str = "file://"
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '/' || c == '-' || c == '_' || c == '.' || c == '~'
+        if plain {
+            out.push(std.text.from_utf8_slice([c]) ?? "")
+        } else {
+            let hex: [u8; 3] = ['%', std.enc.hex_digit_upper(c.to_u64() >> 4), std.enc.hex_digit_upper(c.to_u64() & 15)]
+            out.push(std.text.from_utf8_slice(hex) ?? "")
+        }
+    }
+    out
+}
+
+/// Puts a received clip where the user expects it. Returns whether that worked.
+priv fn take_in(mut r: Running, clip: buddyclip.protocol.Clip) -> bool needs { Host } {
+    if clip.is_text() || clip.is_image() {
+        r.on_clipboard = clip.meta.content_hash.clone()
+        // Without a desktop, `buddyclip paste` is the clipboard.
+        return !r.has_desktop || buddyclip.clipboard.write(clip.meta.mime_type, clip.payload)
+    }
+    let home = std.sys.Env.var("HOME") ?? "."
+    let dir = std.sys.Env.var("XDG_DOWNLOAD_DIR") ?? "$home/Downloads"
+    let path = free_path(dir, clip.meta.file_name ?? "buddyclip-file")
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write(path, clip.payload.clone())?
+    } catch { std.sys.IoError { .. } => { return false } }
+    let link = file_uri(path)
+    r.on_clipboard = buddyclip.protocol.content_hash("text/uri-list", std.bytes.of_str(link))
+    if r.has_desktop { let _ = buddyclip.clipboard.write("text/uri-list", std.bytes.of_str(link)) }
+    true
+}
+
+priv fn preview(clip: buddyclip.protocol.Clip) -> str {
+    if clip.meta.file_name is .Some(name) { return name.clone() }
+    if !clip.is_text() { return "Image" }
+    let text = std.text.from_utf8_lossy(clip.payload).replace("\n", " ").replace("\t", " ")
+    let cut = text.floor_char_boundary(std.num.min(text.len(), 90))
+    text[..cut].clone()
+}
+
+priv fn arrived(mut r: Running, clip: buddyclip.protocol.Clip, fresh: bool) needs { Host } {
+    r.received += 1
+    if !fresh { return }
+    let ok = take_in(mut r, clip)
+    if clip.meta.beam_id is .Some(id) {
+        let landed = buddyclip.protocol.Beam.Landed { beam_id: id.clone(), ok, message: "" }
+        r.scene.apply(landed, seconds())
+        let _ = r.node.beam(clip.meta.origin_device_id, landed)
+    } else if ok && r.has_desktop && r.settings.notifications {
+        buddyclip.clipboard.notify("Copied from ${clip.meta.origin_device_name}", preview(clip))
+    }
+}
+
+priv fn signalled(mut r: Running, signal: buddyclip.protocol.Beam) needs { Host } {
+    if signal is .Hover { thumb_b64, .. } && thumb_b64 is .Some(t) {
+        r.thumb = t.clone()
+        r.item = .None
+    }
+    r.scene.apply(signal, seconds())
+}
+
+/// Plays a pretend beam on this screen. Nothing is sent and the clipboard stays as it is.
+priv fn demo(mut r: Running) needs { std.sys.Clock } {
+    if r.demo < 0.0 { return }
+    let now = seconds()
+    let t = now - r.demo
+    let id: str = "demo"
+    if t < 1.5 {
+        r.scene.apply(.Hover { beam_id: move id, edge: .Right, along: 0.6, progress: std.num.min(t / 0.4, 1.0), thumb_b64: .None }, now)
+        return
+    }
+    r.scene.apply(.Drop { beam_id: id.clone() }, now)
+    r.scene.apply(.Landed { beam_id: move id, ok: true, message: "" }, now)
+    r.demo = -1.0
+}
+
+/// Opens the overlay when a beam starts, draws while it runs, and closes it after.
+priv fn play(mut r: Running) needs { Host } {
+    if !r.scene.active() {
+        close_overlay(mut r)
+        r.overlay_failed = false
+        r.thumb = ""
+        return
+    }
+    if r.overlay is .None && !r.overlay_failed {
+        r.theme = if buddyclip.clipboard.prefers_light() { buddyclip.beam.PAPER } else { buddyclip.beam.GRAPHITE }
+        match move (try buddyclip.overlay.Overlay.open()) {
+            .Ok(o) => r.overlay = .Some(move o)
+            .Err(e) => {
+                log("no overlay: $e")
+                r.overlay_failed = true
+            }
+        }
+    }
+    let held = std.mem.replace(mut r.overlay, .None)
+    match move held {
+        .None => { let _ = r.scene.frame(seconds(), 1.6) }
+        .Some(o) => {
+            if r.item is .None {
+                r.item = buddyclip.paint.Picture.decode(r.thumb, 132 * o.scale())
+                if r.item is .None { r.item = .Some(buddyclip.paint.Picture.card(r.theme, o.scale())) }
+            }
+            if o.ready() {
+                let f = r.scene.frame(seconds(), o.aspect())
+                if f is .Some(frame) { o.show(frame, r.theme, r.item) }
+            }
+            if o.is_lost() {
+                o.close()
+                r.overlay_failed = true
+            } else {
+                r.overlay = .Some(move o)
+            }
+        }
+    }
+}
+
+priv fn close_overlay(mut r: Running) needs { std.sys.Net } {
+    let held = std.mem.replace(mut r.overlay, .None)
+    if held is .Some(_) {
+        match move held {
+            .Some(o) => o.close()
+            .None => {}
+        }
+        r.item = .None
+    }
+}
+
+priv fn say(text: str) -> buddyclip.local.Head { buddyclip.local.Head { text: text.clone() } }
+priv fn refuse(text: str) -> buddyclip.local.Head { buddyclip.local.Head { ok: false, text: text.clone() } }
+
+priv fn beam_out(mut r: Running, move p: buddyclip.local.Packet) -> buddyclip.local.Head needs { Host } {
+    let target: Option<buddyclip.node.Peer> = .None
+    let peers = r.node.peers()
+    for d in peers {
+        let named = p.head.to.is_empty() || std.text.lower(d.device_name).contains(std.text.lower(p.head.to))
+        if d.can_beam && named && target is .None { target = .Some(d.clone()) }
+    }
+    let .Some(d) = target else { return refuse("No connected device can take a beam right now.") }
+    try {
+        let clip = buddyclip.protocol.Clip.new(new_clip_id(), buddyclip.channel.now_ms(), r.settings.device_id, r.settings.device_name, p.head.mime, p.payload.clone())?
+        if p.head.file_name is .Some(name) { clip.meta.file_name = .Some(buddyclip.protocol.safe_file_name(name)) }
+        let id = new_clip_id()
+        if r.node.beam_drop(d.device_id, id, move clip) { say("Beamed to ${d.device_name}") } else { refuse("Could not reach ${d.device_name}.") }
+    } catch { e => refuse("Could not beam that: $e") }
+}
+
+priv fn answer(mut r: Running, move p: buddyclip.local.Packet) -> (buddyclip.local.Head, Vec<u8>) needs { Host } {
+    let none: Vec<u8> = []
+    let cmd = p.head.cmd.clone()
+    if cmd == "changed" {
+        copied_here(mut r, p.head.mime, p.payload.clone())
+        return (say(""), move none)
+    }
+    if cmd == "copy" {
+        r.started_ms = 0
+        let mime = buddyclip.protocol.normal_mime(p.head.mime)
+        copied_here(mut r, mime, p.payload.clone())
+        if r.has_desktop { let _ = buddyclip.clipboard.write(mime, p.payload) }
+        return (say("Copied to ${r.node.peers().len()} devices"), move none)
+    }
+    if cmd == "demo" {
+        if !r.has_desktop { return (refuse("There is no desktop to show it on."), move none) }
+        r.demo = seconds()
+        r.item = .Some(buddyclip.frames.photo())
+        return (say(""), move none)
+    }
+    if cmd == "beam" { return (beam_out(mut r, move p), move none) }
+    if cmd == "clear" {
+        r.cleared_ms = buddyclip.channel.now_ms()
+        r.node.clear(r.cleared_ms)
+        save(r)
+        return (say("History cleared on every device"), move none)
+    }
+    if cmd == "paste" {
+        if r.node.history().len() == 0 { return (refuse("Nothing copied yet."), move none) }
+        return (say(""), r.node.history()[0].payload.clone())
+    }
+    if cmd == "history" {
+        let text: str = ""
+        for c in r.node.history() { text.push("${c.meta.origin_device_name}: ${preview(c)}\n") }
+        return (say(text), move none)
+    }
+    if cmd == "status" {
+        let at = r.node.listening_on()
+        let text: str = "${r.settings.device_name}, key ${r.settings.key.fingerprint()}\n"
+        text.push(if at.is_empty() { "Tailscale is off\n" } else { "Listening on $at\n" })
+        text.push("${r.sent} sent, ${r.received} received\n")
+        for d in r.node.peers() {
+            let note = if d.can_beam { "" } else { ", needs an update to beam" }
+            text.push("Connected: ${d.device_name} (${d.platform}$note)\n")
+        }
+        return (say(text), move none)
+    }
+    (refuse("Unknown command"), move none)
+}
+
+priv fn serve_local(mut r: Running, listener: i32) needs { Host } {
+    let l = std.os.from_raw(listener)
+    let got = try std.sys.Unix.accept(l)
+    let _ = std.os.into_raw(move l)
+    match move got {
+        .Ok(fd) => {
+            let packet = buddyclip.local.receive(fd, 500)
+            if packet is .Some(_) {
+                match move packet {
+                    .Some(p) => {
+                        let (head, payload) = answer(mut r, move p)
+                        let _ = try std.sys.Net.set_nonblocking(fd, false)
+                        let _ = buddyclip.local.send(fd, move head, payload)
+                    }
+                    .None => {}
+                }
+            }
+            std.sys.Net.close_quiet(move fd)
+        }
+        .Err(_) => {}
+    }
+}
+
+/// Starts `wl-paste --watch`, which runs `buddyclip changed` on every copy.
+priv fn watch_clipboard(program: str) -> Option<std.sys.IoChild> needs { std.sys.Process, std.sys.Env } {
+    if (std.sys.Env.var("WAYLAND_DISPLAY") ?? "").is_empty() { return .None }
+    let c = std.sys.command("wl-paste")
+    std.sys.arg(mut c, "--watch")
+    std.sys.arg(mut c, program)
+    std.sys.arg(mut c, "changed")
+    c.stdout = .Null
+    c.stderr = .Null
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }
+    try { .Some(std.sys.spawn_io(c, opts)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+pub fn run(move settings: buddyclip.settings.Settings, folder: str, socket: str, program: str) needs { Host } fails { std.sys.IoError } {
+    // A program we hand the clipboard to may quit early. That must fail the write, not kill us.
+    std.sys.Process.ignore_sigpipe()
+    let learned = buddyclip.settings.load_learned(folder)
+    let node = buddyclip.node.Node.open(buddyclip.node.Config {
+        key: settings.key,
+        device_id: settings.device_id.clone(),
+        device_name: settings.device_name.clone(),
+        platform: "linux",
+        port: settings.port,
+        seeds: settings.peers.clone(),
+        known: learned.known.clone(),
+        cleared_ms: learned.cleared_ms,
+        address: settings.address.clone(),
+    })?
+    let r = Running {
+        node: move node,
+        settings: move settings,
+        folder: folder.clone(),
+        cleared_ms: learned.cleared_ms,
+        started_ms: buddyclip.channel.now_ms(),
+        has_desktop: !(std.sys.Env.var("WAYLAND_DISPLAY") ?? "").is_empty(),
+        scene: buddyclip.beam.Scene.new(.Receiver),
+    }
+    let _ = try std.sys.Fs.remove(socket) // left behind by a crash
+    let listener = std.os.into_raw(std.sys.Unix.listen(socket, 16)?)
+    r.node.watch(listener, LOCAL)?
+    let stop = std.sys.Signals.open([.Term, .Int])?
+    if std.sys.Signals.poll_fd(stop) is .Some(fd) { let _ = try r.node.watch(fd.raw_fd(), STOP) }
+    let watcher = watch_clipboard(program)
+
+    let running = true
+    while running {
+        let busy = r.scene.active() || r.demo >= 0.0
+        if (try r.node.step(if busy { 2 } else { 2_000 })).is_err() { running = false }
+        for t in r.node.take_ready() {
+            if t == LOCAL { serve_local(mut r, listener) }
+            if t == STOP { running = false }
+        }
+        let events = r.node.take_events()
+        for e in events {
+            match e {
+                .Listening(at) => log("listening on $at")
+                .PeersChanged => {
+                    let names: str = ""
+                    for d in r.node.peers() { names.push(" ${d.device_name}") }
+                    log(if names.is_empty() { "no devices connected" } else { "connected:$names" })
+                }
+                .KnownChanged => save(r)
+                .ClipArrived { clip, fresh } => arrived(mut r, clip, fresh)
+                .HistoryCleared(at) => {
+                    r.cleared_ms = at
+                    save(r)
+                }
+                .BeamSignal { signal, .. } => signalled(mut r, signal)
+                .Unreachable(at) => log("can't reach $at, will keep trying")
+            }
+        }
+        demo(mut r)
+        play(mut r)
+    }
+
+    close_overlay(mut r)
+    match move watcher {
+        .Some(c) => c.abort()
+        .None => {}
+    }
+    let _ = try std.sys.Signals.close(move stop)
+    r.node.close()
+    let l = std.os.from_raw(listener)
+    std.sys.Net.close_quiet(move l)
+    let _ = try std.sys.Fs.remove(socket)
+}

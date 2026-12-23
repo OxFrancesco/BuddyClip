@@ -1,0 +1,78 @@
+/// Settings on disk: the same `config.toml` BuddyClip 0.1.x wrote, so a pairing survives the
+/// upgrade, plus a file of its own for the devices it has met.
+namespace buddyclip.settings
+
+pub struct Settings {
+    pub device_id: str
+    pub device_name: str
+    pub key: buddyclip.crypto.Key
+    pub port: u16
+    pub address: Option<str>
+    pub peers: Vec<str>
+    pub notifications: bool
+    pub sync_images: bool
+    pub skip_sensitive: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error { Missing, Broken }
+
+/// What the device learned while running.
+@derive(std.Json)
+pub struct Learned {
+    pub known: Vec<buddyclip.protocol.Known> = []
+    pub cleared_ms: u64 = 0
+}
+
+pub fn folder() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "."
+    let base = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    if base.is_empty() { "$home/.config/buddyclip" } else { "$base/buddyclip" }
+}
+
+pub fn socket_path() -> str needs { std.sys.Env } {
+    // Both folders are closed to other users, which is what keeps the socket private.
+    let dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    if dir.is_empty() { "${folder()}/buddyclip.sock" } else { "$dir/buddyclip.sock" }
+}
+
+pub fn load(path: str) -> Settings needs { std.sys.Fs } fails { Error } {
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => { fail .Missing } }
+    let doc = try { toml.parse(text)? } catch { _ => { fail .Broken } }
+    let .Some(key_text) = doc.get_str("master_key") else { fail .Broken }
+    let key = try { buddyclip.crypto.Key.parse(key_text)? } catch { _ => { fail .Broken } }
+    let port = doc.get_int("port") ?? 9455
+    if port < 1 || port > 65535 { fail .Broken }
+    let peers: Vec<str> = []
+    if doc.get_array("peers") is .Some(list) {
+        for v in list {
+            if v is .Str(s) { peers.push(if s.contains(":") { s.clone() } else { "$s:9455" }) }
+        }
+    }
+    let device_id = doc.get_str("device_id") ?? ""
+    if device_id.is_empty() { fail .Broken }
+    Settings {
+        device_id: move device_id,
+        device_name: doc.get_str("device_name") ?? "Linux",
+        key,
+        port: port.to_u16(),
+        address: doc.get_str("bind_ip"),
+        peers: move peers,
+        notifications: doc.get_bool("notifications") ?? true,
+        sync_images: doc.get_bool("sync_images") ?? true,
+        skip_sensitive: doc.get_bool("skip_sensitive") ?? true,
+    }
+}
+
+pub fn load_learned(dir: str) -> Learned needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text("$dir/devices.json")? } catch { _ => "" }
+    try { std.json.decode<Learned>(text)? } catch { std.json.Bad { .. } => Learned {} }
+}
+
+/// Written beside the file and renamed over it, so a crash can't leave half a file.
+pub fn save_learned(dir: str, l: Learned) needs { std.sys.Fs } {
+    try {
+        std.sys.write_text("$dir/devices.json.new", std.json.encode(l))?
+        std.sys.Fs.rename("$dir/devices.json.new", "$dir/devices.json")?
+    } catch { std.sys.IoError { .. } => {} }
+}
