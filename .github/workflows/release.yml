@@ -19,6 +19,7 @@ jobs:
           curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.19/tools/install/install.sh -o install-blood.sh
           sh install-blood.sh --version 0.0.19
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          cd blood && "$HOME/.blood/bin/blood" pkg fetch
       - run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu libc6-dev-arm64-cross
       - name: Build
         run: |
@@ -46,6 +47,7 @@ jobs:
           curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.19/tools/install/install.sh -o install-blood.sh
           sh install-blood.sh --version 0.0.19
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          cd blood && "$HOME/.blood/bin/blood" pkg fetch
       - name: Install Android NDK 29 & SDK
         run: |
           yes | "${ANDROID_SDK_ROOT:-$ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" \

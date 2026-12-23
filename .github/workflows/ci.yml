@@ -26,5 +26,6 @@ jobs:
           curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.19/tools/install/install.sh -o install-blood.sh
           sh install-blood.sh --version 0.0.19
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          cd blood && "$HOME/.blood/bin/blood" pkg fetch
       - run: cd blood && blood check && blood test
       - run: cd blood && blood build linux -o ../buddyclip && tests/setup.sh ../buddyclip
