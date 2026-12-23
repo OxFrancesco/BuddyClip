@@ -187,8 +187,9 @@ private fun App(note: String?, say: (String?) -> Unit, sendClipboard: () -> Unit
     Box(Modifier.fillMaxSize().background(Look.colors.background)) {
         Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
             Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 6.dp).height(56.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Words("BuddyClip", style = Type.Page, lines = 1)
                 if (config.isPaired) Machine(hand)
-                Words("BuddyClip", Modifier.weight(1f), Type.Page, lines = 1)
+                Spacer(Modifier.weight(1f))
                 if (config.isPaired) IconAction(Glyph.Settings, "Settings") { sheet = Sheet.Settings }
             }
             if (config.isPaired) Home(hand, sendClipboard) else Welcome(scan, { SyncRepository.startGroup(); sheet = Sheet.Code }, { say(pair(it)) })
