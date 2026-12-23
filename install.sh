@@ -102,8 +102,9 @@ if ! command -v wl-copy >/dev/null 2>&1; then
 fi
 
 # An update takes over from the version that is running.
+UPDATED=0
 if systemctl --user is-active --quiet buddyclip.service 2>/dev/null; then
-  systemctl --user restart buddyclip.service && echo "==> Restarted BuddyClip"
+  systemctl --user restart buddyclip.service && UPDATED=1 && echo "==> Updated and restarted. Your devices stay paired."
 fi
 
 if [[ ":$PATH:" != *":$INSTALL_DIR:"* ]]; then
@@ -113,7 +114,7 @@ fi
 
 if [[ "$AUTO_SERVICE" -eq 1 ]]; then
   "$INSTALL_DIR/buddyclip" pair
-else
+elif [[ "$UPDATED" -eq 0 ]]; then
   echo ""
   echo "Now run: buddyclip pair"
   echo "It sets this computer up and shows a code. Scan it with the Android app:"
