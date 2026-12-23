@@ -10,6 +10,10 @@ const SETTLE_MS: u64 = 1_500
 pub bundle System = { buddyclip.node.Host, std.sys.Unix, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Signals }
 pub bundle Host = { System, buddyclip.overlay.Native }
 
+/// Something we put on the clipboard. The watcher reports it a moment later.
+priv struct Own { hash: str, at_ms: u64 }
+const ECHO_MS: u64 = 10_000
+
 priv struct Running {
     node: buddyclip.node.Node
     settings: buddyclip.settings.Settings
@@ -27,8 +31,13 @@ priv struct Running {
     theme: buddyclip.beam.Theme = buddyclip.beam.GRAPHITE
     sent: u64 = 0
     received: u64 = 0
+    program: str
     /// A received photo that still has to be offered as PNG.
     jpeg: Vec<u8> = []
+    /// Hash of `jpeg`, and whether a converter still has to be started for it.
+    jpeg_hash: str = ""
+    convert: bool = false
+    own: Vec<Own> = []
     /// When `buddyclip demo` started, or -1.
     demo: f64 = -1.0
 }
@@ -46,13 +55,30 @@ priv fn save(r: Running) needs { std.sys.Fs } {
     buddyclip.settings.save_learned(r.folder, buddyclip.settings.Learned { known: r.node.known(), cleared_ms: r.cleared_ms })
 }
 
+/// Puts something on the clipboard and remembers that it was us.
+priv fn put(mut r: Running, mime: str, payload: [u8]) -> bool needs { Host } {
+    let now = buddyclip.channel.now_ms()
+    r.on_clipboard = buddyclip.protocol.content_hash(mime, payload)
+    r.own.retain { o => o.at_ms + ECHO_MS > now }
+    r.own.push(Own { hash: r.on_clipboard.clone(), at_ms: now })
+    buddyclip.clipboard.write(mime, payload)
+}
+
+priv fn drop_photo(mut r: Running) {
+    r.jpeg = []
+    r.jpeg_hash = ""
+    r.convert = false
+}
+
 /// Shares something copied on this computer.
 priv fn copied_here(mut r: Running, mime: str, move payload: Vec<u8>) needs { Host } {
     let hash = buddyclip.protocol.content_hash(buddyclip.protocol.normal_mime(mime), payload)
     if hash == r.on_clipboard { return }
-    r.on_clipboard = hash.clone()
-    r.jpeg = []
     let now = buddyclip.channel.now_ms()
+    // An echo can come late, when the photo is already there as PNG.
+    for o in r.own { if o.hash == hash && o.at_ms + ECHO_MS > now { return } }
+    r.on_clipboard = hash.clone()
+    drop_photo(mut r)
     if now < r.started_ms + SETTLE_MS { return }
     try {
         let clip = buddyclip.protocol.Clip.new(new_clip_id(), now, r.settings.device_id, r.settings.device_name, mime, move payload)?
@@ -92,11 +118,17 @@ priv fn file_uri(path: str) -> str {
 
 /// Puts a received clip where the user expects it. Returns whether that worked.
 priv fn take_in(mut r: Running, clip: buddyclip.protocol.Clip) -> bool needs { Host } {
+    drop_photo(mut r)
     if clip.is_text() || clip.is_image() {
-        r.on_clipboard = clip.meta.content_hash.clone()
-        r.jpeg = if r.has_desktop && clip.is_image() && clip.meta.mime_type != "image/png" { clip.payload.clone() } else { [] }
         // Without a desktop, `buddyclip paste` is the clipboard.
-        return !r.has_desktop || buddyclip.clipboard.write(clip.meta.mime_type, clip.payload)
+        if !r.has_desktop { return true }
+        let ok = put(mut r, clip.meta.mime_type, clip.payload)
+        if ok && clip.is_image() && clip.meta.mime_type != "image/png" {
+            r.jpeg = clip.payload.clone()
+            r.jpeg_hash = r.on_clipboard.clone()
+            r.convert = true
+        }
+        return ok
     }
     let home = std.sys.Env.var("HOME") ?? "."
     let dir = std.sys.Env.var("XDG_DOWNLOAD_DIR") ?? "$home/Downloads"
@@ -106,8 +138,7 @@ priv fn take_in(mut r: Running, clip: buddyclip.protocol.Clip) -> bool needs { H
         std.sys.Fs.write(path, clip.payload.clone())?
     } catch { std.sys.IoError { .. } => { return false } }
     let link = file_uri(path)
-    r.on_clipboard = buddyclip.protocol.content_hash("text/uri-list", std.bytes.of_str(link))
-    if r.has_desktop { let _ = buddyclip.clipboard.write("text/uri-list", std.bytes.of_str(link)) }
+    if r.has_desktop { let _ = put(mut r, "text/uri-list", std.bytes.of_str(link)) }
     true
 }
 
@@ -122,12 +153,15 @@ priv fn preview(clip: buddyclip.protocol.Clip) -> str {
 priv fn arrived(mut r: Running, clip: buddyclip.protocol.Clip, fresh: bool) needs { Host } {
     r.received += 1
     if !fresh { return }
+    let watched = r.scene.active()
     let ok = take_in(mut r, clip)
     if clip.meta.beam_id is .Some(id) {
         let landed = buddyclip.protocol.Beam.Landed { beam_id: id.clone(), ok, message: "" }
         r.scene.apply(landed, seconds())
         let _ = r.node.beam(clip.meta.origin_device_id, landed)
-    } else if ok && r.has_desktop && r.settings.notifications {
+    }
+    // After a long wait the beam is over, so say it arrived.
+    if (clip.meta.beam_id.is_none() || !watched) && ok && r.has_desktop && r.settings.notifications {
         buddyclip.clipboard.notify("Copied from ${clip.meta.origin_device_name}", preview(clip))
     }
 }
@@ -161,16 +195,17 @@ priv fn has_notch() -> bool needs { std.sys.Fs } {
     model.contains("MacBook Pro (14-inch") || model.contains("MacBook Pro (16-inch") || model.contains("MacBook Air (13-inch, M2") || model.contains("MacBook Air (15-inch")
 }
 
-/// Many clipboard managers and apps only take PNG, and phones send JPEG. Once the beam is over
-/// there is time to convert, so the picture is offered again in the form they accept.
-priv fn offer_png(mut r: Running) needs { Host } {
-    if r.scene.active() || r.jpeg.is_empty() { return }
-    let jpeg = std.mem.replace(mut r.jpeg, [])
-    try {
-        let png = image.png_encode(image.decode(jpeg, image.Caps.default())?)?
-        r.on_clipboard = buddyclip.protocol.content_hash("image/png", png)
-        let _ = buddyclip.clipboard.write("image/png", png)
-    } catch { _ => log("could not convert a picture to PNG") }
+/// Many clipboard managers and apps only take PNG, and phones send JPEG. This starts
+/// `buddyclip convert`, which fetches the photo from us, makes the PNG beside us so the beam keeps
+/// playing, and hands it back.
+priv fn start_converter(r: Running) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let c = std.sys.command(r.program)
+    std.sys.arg(mut c, "convert")
+    std.sys.arg(mut c, r.jpeg_hash)
+    c.stdout = .Null
+    c.stderr = .Null
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }
+    try { .Some(std.sys.spawn_io(c, opts)?) } catch { std.sys.IoError { .. } => .None }
 }
 
 /// Opens the overlay when a beam starts, draws while it runs, and closes it after.
@@ -253,11 +288,27 @@ priv fn answer(mut r: Running, move p: buddyclip.local.Packet) -> (buddyclip.loc
         copied_here(mut r, p.head.mime, p.payload.clone())
         return (say(""), move none)
     }
+    if cmd == "photo" {
+        if p.head.to != r.jpeg_hash || r.jpeg.is_empty() { return (refuse("It is gone."), move none) }
+        return (say(""), r.jpeg.clone())
+    }
+    if cmd == "converted" {
+        // Something else may have been copied meanwhile.
+        if p.head.to == r.jpeg_hash && r.jpeg_hash == r.on_clipboard && !p.payload.is_empty() { let _ = put(mut r, "image/png", p.payload) }
+        if p.head.to == r.jpeg_hash { drop_photo(mut r) }
+        return (say(""), move none)
+    }
+    // A password, a file, or nothing at all is on the clipboard now.
+    if cmd == "private" {
+        r.on_clipboard = ""
+        drop_photo(mut r)
+        return (say(""), move none)
+    }
     if cmd == "copy" {
         r.started_ms = 0
         let mime = buddyclip.protocol.normal_mime(p.head.mime)
         copied_here(mut r, mime, p.payload.clone())
-        if r.has_desktop { let _ = buddyclip.clipboard.write(mime, p.payload) }
+        if r.has_desktop { let _ = put(mut r, mime, p.payload) }
         return (say("Copied to ${r.node.peers().len()} devices"), move none)
     }
     if cmd == "demo" {
@@ -368,6 +419,7 @@ pub fn run(move settings: buddyclip.settings.Settings, folder: str, socket: str,
         node: move node,
         settings: move settings,
         folder: folder.clone(),
+        program: program.clone(),
         cleared_ms: learned.cleared_ms,
         started_ms: buddyclip.channel.now_ms(),
         has_desktop: !(std.sys.Env.var("WAYLAND_DISPLAY") ?? "").is_empty(),
@@ -382,6 +434,7 @@ pub fn run(move settings: buddyclip.settings.Settings, folder: str, socket: str,
 
     let beacon: Option<std.sys.PipeChild> = .None
     let beacon_until: u64 = 0
+    let converter: Option<std.sys.IoChild> = .None
 
     let running = true
     while running {
@@ -415,17 +468,38 @@ pub fn run(move settings: buddyclip.settings.Settings, folder: str, socket: str,
                     r.cleared_ms = at
                     save(r)
                 }
+                .Transfer { state, .. } => { if state == .Failed { log("something could not be delivered in 10 minutes") } }
                 .BeamSignal { signal, .. } => signalled(mut r, signal)
                 .Unreachable(at) => log("can't reach $at, will keep trying")
             }
         }
         demo(mut r)
         play(mut r)
-        offer_png(mut r)
+        if r.convert {
+            r.convert = false
+            let next = start_converter(r)
+            let old = std.mem.replace(mut converter, move next)
+            match move old { .Some(c) => c.abort(), .None => {} }
+        }
+        // Let go of it as soon as it is done, whether or not it managed.
+        let running_one = std.mem.replace(mut converter, .None)
+        let still: Option<std.sys.IoChild> = match move running_one {
+            .Some(c) => {
+                let over = (try c.try_wait()).ok() is .Some(.Some(_))
+                if over {
+                    let _ = try c.close_exit()
+                    .None
+                } else { .Some(move c) }
+            }
+            .None => .None
+        }
+        let empty = std.mem.replace(mut converter, move still)
+        match move empty { .Some(c) => c.abort(), .None => {} }
     }
 
     close_overlay(mut r)
     match move beacon { .Some(b) => b.abort(), .None => {} }
+    match move converter { .Some(c) => c.abort(), .None => {} }
     match move watcher {
         .Some(c) => c.abort()
         .None => {}

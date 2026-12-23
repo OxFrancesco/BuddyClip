@@ -104,7 +104,7 @@ class MainActivity : ComponentActivity() {
         openCode(intent)
         setContent {
             BuddyTheme {
-                App(note, { note = it }, sendClipboard = { note = SyncRepository.sendClipboard(this, onlyIfNew = false).message() }, feel = { nearby.start() })
+                App(note, { note = it }, sendClipboard = { SyncRepository.sendClipboard(this, onlyIfNew = false).let { if (it !is Sent.Sending) note = it.message() } }, feel = { nearby.start() })
             }
         }
     }
@@ -123,10 +123,12 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         sentThisVisit = false
         nearby.start()
+        BuddyClipSyncService.onScreen.value = true
     }
 
     override fun onStop() {
         nearby.stop()
+        BuddyClipSyncService.onScreen.value = false
         super.onStop()
     }
 
@@ -257,6 +259,7 @@ private fun Home(hand: BeamHand, sendClipboard: () -> Unit) {
                 Tab.Files -> Files(hand, files)
             }
         }
+        Sending()
         when (tab) {
             Tab.Clipboard -> Action("Send my clipboard", sendClipboard, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp), Kind.Primary)
             Tab.Files -> Action("Choose files", { pick.launch(arrayOf("*/*")) }, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp), Kind.Primary)
@@ -342,7 +345,7 @@ private fun Clips(hand: BeamHand) {
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 8.dp)) {
         items(history, key = { it.id }) { clip ->
             val picture = remember(clip.id) { if (clip.isImage) decode(clip.payload, 512) else null }
-            val item = remember(clip.id) { Item(picture) { SyncRepository.Held(clip.mimeType, clip.payload, clip.fileName) } }
+            val item = remember(clip.id) { Item(picture, isFile = clip.fileName != null) { SyncRepository.Held(clip.mimeType, clip.payload, clip.fileName) } }
             Column(Modifier.clickable { SyncRepository.copy(context, clip); hand.message = "Copied" }.beamable(hand, item).padding(horizontal = 16.dp, vertical = 12.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     if (picture != null) {
@@ -431,7 +434,7 @@ private fun Files(hand: BeamHand, files: List<Uri>) {
     LazyColumn(Modifier.fillMaxSize()) {
         items(files, key = { it.toString() }) { uri ->
             val name = remember(uri) { SyncRepository.nameOf(context, uri) }
-            val item = remember(uri) { Item(null) { SyncRepository.hold(context, uri) } }
+            val item = remember(uri) { Item(null, isFile = true) { SyncRepository.hold(context, uri, original = true) } }
             Row(Modifier.fillMaxWidth().beamable(hand, item).padding(horizontal = 16.dp).height(56.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 Mark(Glyph.File, size = 22.dp)
                 Words(name, lines = 1)

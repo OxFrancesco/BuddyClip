@@ -7,6 +7,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.ImageDecoder
+import android.media.ExifInterface
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -31,6 +32,12 @@ import java.util.concurrent.TimeUnit
 const val TEXT = "text/plain;charset=utf-8"
 const val MAX_BYTES = 16 * 1024 * 1024
 
+/** Photos are sent at this size: sharp on any screen, and there in a moment. */
+private const val PHOTO_SIDE = 2_048
+/** Screenshots are full of small text, so they keep more. */
+private const val PNG_SIDE = 2_600
+private const val LIGHT_ENOUGH = 700_000L
+
 class Clip(
     val id: String,
     val originName: String,
@@ -50,6 +57,8 @@ class Clip(
 
 sealed interface Sent {
     data class To(val where: String) : Sent
+    /** On its way. [Transfers] knows when it is there. */
+    data class Sending(val where: String) : Sent
     data object Unchanged : Sent
     data object Empty : Sent
     data object Private : Sent
@@ -57,6 +66,7 @@ sealed interface Sent {
 
     fun message() = when (this) {
         is To -> "Copied to $where"
+        is Sending -> "Sending to $where"
         Unchanged -> "Already on your devices"
         Empty -> "Nothing to send"
         Private -> "Passwords are never sent"
@@ -123,6 +133,7 @@ object SyncRepository {
     fun stop() {
         engine?.stop()
         engine = null
+        Transfers.clear()
         _devices.value = emptyList()
         _address.value = null
     }
@@ -205,6 +216,8 @@ object SyncRepository {
                 save { it.copy(historyClearedAtMs = maxOf(it.historyClearedAtMs, r.atMs)) }
                 _history.value = _history.value.filter { it.createdAtMs > r.atMs }
             }
+            "transfer" -> Transfers.heard(r)
+            "sent" -> if (!r.ok) Transfers.fail(r.text)
             "beam" -> r.signal?.let { _beams.tryEmit(r.from to it) }
             "clip" -> {
                 val m = r.meta ?: return
@@ -315,7 +328,7 @@ object SyncRepository {
     fun sendText(text: String) = share(TEXT, text.toByteArray())
 
     /** Copies something to every device. */
-    fun share(mime: String, bytes: ByteArray, onlyIfNew: Boolean = false): Sent {
+    fun share(mime: String, bytes: ByteArray, onlyIfNew: Boolean = false, picture: Bitmap? = null): Sent {
         if (!_config.value.isPaired) return Sent.Failed("Open BuddyClip and connect a device first")
         if (bytes.isEmpty()) return Sent.Empty
         if (bytes.size > MAX_BYTES) return Sent.Failed("That is larger than 16 MB")
@@ -326,42 +339,44 @@ object SyncRepository {
         val e = engine ?: return Sent.Failed("BuddyClip could not start")
         lastDigest = digest
         val id = UUID.randomUUID().toString()
+        val to = _devices.value
+        val where = when (to.size) {
+            0 -> _config.value.known.singleOrNull()?.name ?: "your devices"
+            1 -> to[0].name
+            else -> "${to.size} devices"
+        }
+        val isImage = mime.startsWith("image/")
+        if (isImage) Transfers.begin(app, id, where, picture ?: small(bytes), isFile = false)
         e.send(Command("share", id = id, mime = mime), bytes)
         remember(Clip(id, _config.value.deviceName, mime, bytes, System.currentTimeMillis()))
-        val to = _devices.value
-        return Sent.To(
-            when (to.size) {
-                0 -> "your devices once they connect"
-                1 -> to[0].name
-                else -> "${to.size} devices"
-            },
-        )
+        return if (isImage) Sent.Sending(where) else if (to.isEmpty()) Sent.To("$where once connected") else Sent.To(where)
     }
 
     fun signal(to: String, signal: BeamSignal) = tell(Command("signal", to = to, signal = signal))
 
-    fun beam(to: String, beamId: String, item: Held) = tell(
-        Command("beam", id = UUID.randomUUID().toString(), mime = item.mime, fileName = item.name, to = to, beamId = beamId),
-        item.bytes,
-    )
+    /** Shows a transfer at once, while the item is still being read. Give the id to [beam] or [Transfers.drop]. */
+    fun expect(to: Device, picture: Bitmap?, isFile: Boolean): String {
+        val id = UUID.randomUUID().toString()
+        Transfers.begin(app, id, to.name, picture, isFile)
+        return id
+    }
+
+    fun beam(to: String, beamId: String, item: Held, id: String) {
+        if (engine == null) return Transfers.fail(id)
+        tell(Command("beam", id = id, mime = item.mime, fileName = item.name, to = to, beamId = beamId), item.bytes)
+    }
 
     /** Something read into memory, ready to send. */
     class Held(val mime: String, val bytes: ByteArray, val name: String?)
 
     /**
-     * Reads a file or photo. Photos in formats other devices may not open become JPEG. Null when
-     * it can't be read or is over 16 MB.
+     * Reads a file or photo. Photos become a JPEG that travels fast and opens everywhere, unless
+     * [original] asks for the file itself. Null when it can't be read or is over 16 MB.
      */
-    fun hold(context: Context, uri: Uri, mimeHint: String? = null): Held? = runCatching {
+    fun hold(context: Context, uri: Uri, mimeHint: String? = null, original: Boolean = false): Held? = runCatching {
         val resolver = context.contentResolver
         val mime = (mimeHint ?: resolver.getType(uri) ?: "application/octet-stream").lowercase()
-        if (mime.startsWith("image/") && mime != "image/png" && mime != "image/jpeg" &&
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
-        ) {
-            val out = ByteArrayOutputStream()
-            ImageDecoder.decodeBitmap(ImageDecoder.createSource(resolver, uri)).compress(Bitmap.CompressFormat.JPEG, 92, out)
-            return@runCatching Held("image/jpeg", out.toByteArray(), null).takeIf { it.bytes.size <= MAX_BYTES }
-        }
+        if (mime.startsWith("image/") && !original) runCatching { lighter(context, uri, mime) }.getOrNull()?.let { return@runCatching it }
         val out = ByteArrayOutputStream()
         resolver.openInputStream(uri)!!.use { input ->
             val chunk = ByteArray(65_536)
@@ -373,8 +388,52 @@ object SyncRepository {
             }
         }
         if (out.size() == 0) return@runCatching null
+        // Pictures go on the clipboard, so an original that should be kept travels as a plain file.
+        if (original) return@runCatching Held("application/octet-stream", out.toByteArray(), nameOf(context, uri))
         val name = if (mime.startsWith("image/")) null else nameOf(context, uri)
         Held(mime, out.toByteArray(), name)
+    }.getOrNull()
+
+    /** The photo at a size that travels fast, or null when it is best sent as it is. */
+    private fun lighter(context: Context, uri: Uri, mime: String): Held? {
+        val isPng = mime == "image/png"
+        val opensAnywhere = isPng || mime == "image/jpeg"
+        val size = runCatching { context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } }.getOrNull() ?: -1L
+        // Not everything that opens a photo knows how to turn it upright.
+        val upright = mime != "image/jpeg" || runCatching {
+            context.contentResolver.openInputStream(uri)!!.use { ExifInterface(it).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL) } <= ExifInterface.ORIENTATION_NORMAL
+        }.getOrDefault(true)
+        if (opensAnywhere && upright && size in 1..LIGHT_ENOUGH) return null
+        val limit = if (isPng) PNG_SIDE else PHOTO_SIDE
+        val bitmap = ImageDecoder.decodeBitmap(ImageDecoder.createSource(context.contentResolver, uri)) { decoder, info, _ ->
+            val k = limit.toFloat() / maxOf(info.size.width, info.size.height)
+            if (k < 1f) decoder.setTargetSize((info.size.width * k).toInt().coerceAtLeast(1), (info.size.height * k).toInt().coerceAtLeast(1))
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+        }
+        val out = ByteArrayOutputStream()
+        if (seeThrough(bitmap)) { // JPEG would fill it with black
+            if (isPng) return null
+            bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+            return Held("image/png", out.toByteArray(), null).takeIf { out.size() <= MAX_BYTES }
+        }
+        bitmap.compress(Bitmap.CompressFormat.JPEG, if (isPng) 90 else 84, out)
+        if (opensAnywhere && upright && size > 0 && out.size() >= size) return null
+        return Held("image/jpeg", out.toByteArray(), null)
+    }
+
+    private fun seeThrough(bitmap: Bitmap): Boolean {
+        if (!bitmap.hasAlpha()) return false
+        val tiny = Bitmap.createScaledBitmap(bitmap, 48, 48, true)
+        val pixels = IntArray(48 * 48).also { tiny.getPixels(it, 0, 48, 0, 0, 48, 48) }
+        return pixels.any { (it ushr 24) < 250 }
+    }
+
+    private fun small(bytes: ByteArray): Bitmap? = runCatching {
+        ImageDecoder.decodeBitmap(ImageDecoder.createSource(java.nio.ByteBuffer.wrap(bytes))) { decoder, info, _ ->
+            val k = 160f / minOf(info.size.width, info.size.height)
+            if (k < 1f) decoder.setTargetSize((info.size.width * k).toInt().coerceAtLeast(1), (info.size.height * k).toInt().coerceAtLeast(1))
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+        }
     }.getOrNull()
 
     fun nameOf(context: Context, uri: Uri): String =

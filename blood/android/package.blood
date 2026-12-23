@@ -1,7 +1,7 @@
 /// BuddyClip for Android: everything but the screens, as one library the app loads.
 Package {
     name: "buddyclip.android"
-    version: "0.2.0"
+    version: "0.2.1"
     deps: [Dep { name: "buddyclip.core", caps: [.Net, .Random, .Clock, .Scheduler], allow_ffi: true }]
     caps: [.Net, .Random, .Clock, .Scheduler]
     ffi: Ffi {

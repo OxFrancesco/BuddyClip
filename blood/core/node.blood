@@ -16,9 +16,26 @@ const SILENCE_MS: u64 = 65_000
 const MAX_BACKOFF_MS: u64 = 60_000
 /// Older clips go to history but never replace what is on the clipboard.
 const FRESH_MS: u64 = 30_000
+/// Something a person sent keeps trying for this long, and still counts as fresh when it lands.
+const LIVE_MS: u64 = 600_000
+const PIECE: u64 = 32_768
+/// How much may be on its way at once. Grows while answers come quickly, so a fast network is
+/// used fully and a slow one doesn't fill up and hold back everything else.
+const MIN_WINDOW: u64 = 65_536
+const MAX_WINDOW: u64 = 1_048_576
+/// No answer for this long while pieces are under way means the connection is stuck. A new one
+/// continues where it stopped.
+const STALL_MS: u64 = 3_000
+/// Longest wait between attempts while a person is waiting for something.
+const EAGER_MS: u64 = 2_000
 const MAX_HISTORY: u64 = 25
 const MAX_HISTORY_BYTES: u64 = 67_108_864
 const MAX_KNOWN: u64 = 64
+/// Enough for anyone, and a faulty device can't fill the memory.
+const MAX_OUTGOING: u64 = 64
+const MAX_INCOMING: u64 = 4
+const MAX_AWAY: u64 = 16
+const MAX_OUTBOX: u64 = 2 * buddyclip.protocol.MAX_FRAME
 const LISTENER: u64 = 1
 
 pub bundle Host = { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.os.Libc }
@@ -58,9 +75,49 @@ pub enum Event {
     /// `fresh` is true when it was copied just now or beamed here, so it belongs on the clipboard.
     ClipArrived { clip: buddyclip.protocol.Clip, fresh: bool }
     HistoryCleared(u64)
+    /// How something a person sent is getting on. `done` is what the other device really has.
+    Transfer { id: str, to: str, done: u64, total: u64, state: Progress }
     BeamSignal { from: str, signal: buddyclip.protocol.Beam }
     /// Said once per device until something changes.
     Unreachable(str)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Progress { Waiting, Moving, Done, Failed }
+
+@derive(Copy)
+priv struct Mark { end: u64, at_ms: u64 }
+
+/// A clip on its way to one device.
+priv struct Outgoing {
+    to: str
+    clip: buddyclip.protocol.Clip
+    live: bool
+    since_ms: u64
+    /// The connection it travels on, or 0.
+    token: u64 = 0
+    /// False after a reconnect, until the other side says what it already has.
+    steady: bool = true
+    sent: u64 = 0
+    acked: u64 = 0
+    /// When the other side last answered.
+    moved_ms: u64 = 0
+    window: u64 = 131_072
+    marks: Vec<Mark> = []
+}
+
+/// A device that was connected a moment ago.
+priv struct Away { device_id: str, since_ms: u64 }
+
+/// A clip that is arriving in pieces. Outlives the connection.
+priv struct Incoming {
+    id: str
+    from: str
+    meta: buddyclip.protocol.Meta
+    live: bool
+    began_ms: u64
+    touched_ms: u64
+    payload: std.bytes.Bytes
 }
 
 @derive(Copy, Eq)
@@ -84,6 +141,8 @@ priv struct Conn {
     opened_ms: u64
     heard_ms: u64
     pinged_ms: u64
+    /// When the message now arriving began, or 0.
+    frame_ms: u64 = 0
     dead: bool = false
 }
 
@@ -110,6 +169,10 @@ pub struct Node {
     priv cleared_ms: u64 = 0
     /// Copied while nobody was connected, for 0.1.x computers that never ask for it.
     priv unsent: Option<buddyclip.protocol.Clip> = .None
+    /// In sending order for each device: what people sent first, then history.
+    priv outgoing: Vec<Outgoing> = []
+    priv incoming: Vec<Incoming> = []
+    priv away: Vec<Away> = []
     priv events: Vec<Event> = []
     priv ready: Vec<std.sys.PollEvent> = []
     priv next_token: u64 = 2
@@ -188,13 +251,22 @@ pub fn Node.peers(n: Node) -> Vec<Peer> {
     out
 }
 
-/// Shares a clip with every device. False when it is already the newest one.
+/// Shares a clip with every device, also when it is the same as the last one: whoever sends
+/// something twice wants it to arrive. False when that is impossible.
 pub fn Node.share(mut n: Node, clip: buddyclip.protocol.Clip) -> bool needs { Host } {
-    if !remember(mut n, clip) { return false }
-    if relay(mut n, clip, "", "") == 0 {
+    if !remember(mut n, clip, true) { return false }
+    if n.peers().is_empty() {
         n.unsent = .Some(clip.clone())
         n.reconnect()
     }
+    let now = buddyclip.channel.now_ms()
+    let to: Vec<str> = []
+    for p in n.peers() { to.push(p.device_id.clone()) }
+    // Also for devices that dropped out a moment ago. They get it when they are back.
+    for a in n.away { if !to.contains(a.device_id) && a.since_ms + LIVE_MS > now { to.push(a.device_id.clone()) } }
+    if to.is_empty() { for k in n.known { to.push(k.device_id.clone()) } }
+    for id in to { send_clip(mut n, id, clip, true, now) }
+    pump(mut n, now)
     true
 }
 
@@ -207,7 +279,10 @@ pub fn Node.beam(mut n: Node, device_id: str, signal: buddyclip.protocol.Beam) -
 pub fn Node.beam_drop(mut n: Node, device_id: str, beam_id: str, move clip: buddyclip.protocol.Clip) -> bool needs { Host } {
     if !n.beam(device_id, .Drop { beam_id: beam_id.clone() }) { return false }
     clip.meta.beam_id = .Some(beam_id.clone())
-    send_to(mut n, device_id, .ClipPush(move clip))
+    let now = buddyclip.channel.now_ms()
+    send_clip(mut n, device_id, clip, true, now)
+    pump(mut n, now)
+    true
 }
 
 pub fn Node.clear(mut n: Node, at_ms: u64) needs { Host } { forget_until(mut n, at_ms, "") }
@@ -257,6 +332,7 @@ pub fn Node.step(mut n: Node, timeout_ms: u64) needs { Host } fails { std.sys.Io
     n.ready = move ready
     watch_the_clock(mut n, after)
     sweep(mut n)
+    pump(mut n, after)
 }
 
 /// How long there is really nothing to do: `limit_ms`, or less when a retry or a timeout is due.
@@ -264,6 +340,9 @@ priv fn patience(n: Node, now: u64, limit_ms: u64) -> u64 {
     let until = std.num.min(now + limit_ms, std.num.max(n.check_address_ms, now))
     for c in n.conns {
         if c.stage != .Open { until = std.num.min(until, c.opened_ms + HELLO_TIMEOUT_MS + 1) }
+    }
+    for o in n.outgoing {
+        if is_stoppable(o) { until = std.num.min(until, o.moved_ms + STALL_MS + 1) }
     }
     for t in n.targets {
         if t.retired || is_dialing(n, t.address) || (!t.device_id.is_empty() && is_open(n, t.device_id)) { continue }
@@ -403,7 +482,7 @@ priv fn dial_due(mut n: Node, now: u64) needs { Host } {
         let id = n.targets[i].device_id.clone()
         if n.targets[i].retired || now < n.targets[i].next_ms { continue }
         if is_dialing(n, address) || (!id.is_empty() && is_open(n, id)) { continue }
-        let wait = n.targets[i].backoff_ms
+        let wait = if is_awaited(n, id) { std.num.min(n.targets[i].backoff_ms, EAGER_MS) } else { n.targets[i].backoff_ms }
         n.targets[i].next_ms = now + wait
         n.targets[i].backoff_ms = std.num.min(wait * 2, MAX_BACKOFF_MS)
         if !dial(mut n, address, now) { dial_failed(mut n, address) }
@@ -545,13 +624,18 @@ priv fn read_inbox(mut n: Node, i: u64, now: u64) needs { Host } {
             n.conns[i].dead = true
             return
         }
-        if n.conns[i].inbox.len() - at - 4 < size { break }
+        let began = if n.conns[i].frame_ms > 0 { n.conns[i].frame_ms } else { now }
+        if n.conns[i].inbox.len() - at - 4 < size {
+            n.conns[i].frame_ms = began
+            break
+        }
+        n.conns[i].frame_ms = 0
         let plain = std.bytes.Bytes.new()
         let ok = (try n.conns[i].unseal.open(n.conns[i].inbox.view_range(at + 4, at + 4 + size), mut plain)).is_ok()
         at += 4 + size
         if !ok { n.conns[i].dead = true; return }
         match move (try buddyclip.protocol.Message.decode(plain)) {
-            .Ok(m) => on_message(mut n, i, move m, now)
+            .Ok(m) => on_message(mut n, i, move m, now, began)
             .Err(_) => n.conns[i].dead = true
         }
     }
@@ -579,10 +663,16 @@ priv fn enqueue(mut c: Conn, m: buddyclip.protocol.Message) {
     if c.dead || m.level() > c.level { return }
     let plain = std.bytes.Bytes.new()
     if (try m.encode(mut plain)).is_err() { return }
-    if (try c.seal.seal(plain, mut c.outbox)).is_err() { c.dead = true }
+    if (try c.seal.seal(plain, mut c.outbox)).is_err() || c.outbox.len() - c.sent > MAX_OUTBOX { c.dead = true }
 }
 
 priv fn watch_the_clock(mut n: Node, now: u64) needs { Host } {
+    for o in n.outgoing {
+        if !is_stoppable(o) || now <= o.moved_ms + STALL_MS { continue }
+        if index_of(n, o.token) is .Some(i) { n.conns[i].dead = true }
+    }
+    n.incoming.retain { x => x.touched_ms + LIVE_MS > now }
+    n.away.retain { a => a.since_ms + LIVE_MS > now }
     for i in 0..n.conns.len() {
         let open = n.conns[i].stage == .Open
         let quiet = now - std.num.min(now, n.conns[i].heard_ms)
@@ -608,12 +698,23 @@ priv fn sweep(mut n: Node) needs { Host } {
         let _ = try std.sys.Poll.deregister(mut n.poll, n.conns[i].fd)
         let fd = std.os.from_raw(n.conns[i].fd)
         std.sys.Net.close_quiet(move fd)
+        let token = n.conns[i].token
         let was_open = n.conns[i].stage == .Open
         let dialed = n.conns[i].dialed.clone()
         let id = n.conns[i].peer.device_id.clone()
         let _ = try n.conns.swap_remove(i)
         if was_open {
             left = true
+            n.away.retain { a => a.device_id != id }
+            if n.away.len() >= MAX_AWAY { let _ = try n.away.remove(0) }
+            // History is asked for again on the next connection.
+            n.outgoing.retain { o => o.live || o.to != id }
+            n.away.push(Away { device_id: id.clone(), since_ms: buddyclip.channel.now_ms() })
+            for k in 0..n.outgoing.len() {
+                if n.outgoing[k].token != token { continue }
+                n.outgoing[k].token = 0
+                tell(mut n, k, .Waiting)
+            }
             for t in mut n.targets {
                 if t.device_id == id { t.next_ms = 0 }
             }
@@ -649,23 +750,243 @@ priv fn send_to(mut n: Node, device_id: str, m: buddyclip.protocol.Message) -> b
     !n.conns[i].dead
 }
 
-/// Passes a clip on, except to `from` and `origin`. Returns how many devices it went to.
-priv fn relay(mut n: Node, clip: buddyclip.protocol.Clip, from: str, origin: str) -> u64 needs { Host } {
-    let reached: u64 = 0
+/// Passes on a clip that came from `from`, except to `origin`.
+priv fn relay(mut n: Node, clip: buddyclip.protocol.Clip, from: str, origin: str, now: u64) needs { Host } {
     let peers = n.peers()
     for p in peers {
         if p.device_id == from || p.device_id == origin { continue }
         let .Some(i) = route(n, p.device_id) else { continue }
-        // Passing on someone else's clip: offer it first, they probably have it already.
-        if !from.is_empty() && n.conns[i].level >= 2 {
+        // Offer it first, they probably have it already.
+        if n.conns[i].level >= 2 {
             enqueue(mut n.conns[i], .ClipOffer(clip.meta.id.clone()))
+            flush(mut n, i)
         } else {
-            enqueue(mut n.conns[i], .ClipPush(clip.clone()))
+            send_clip(mut n, p.device_id, clip, false, now)
         }
-        flush(mut n, i)
-        reached += 1
     }
-    reached
+}
+
+// -- Transfers ----------------------------------------------------------------------------------
+
+priv fn is_awaited(n: Node, device_id: str) -> bool {
+    for o in n.outgoing {
+        if o.live && o.to == device_id { return true }
+    }
+    false
+}
+
+/// Whether silence means trouble. Older versions take a clip in one go and can't say how far they are.
+priv fn is_stoppable(o: Outgoing) -> bool { o.token != 0 && o.sent > o.acked && o.sent != WHOLE }
+
+/// `sent` while a clip is on its way in one go.
+const WHOLE: u64 = 18_446_744_073_709_551_615
+
+priv fn tell(mut n: Node, k: u64, state: Progress) {
+    if !n.outgoing[k].live { return }
+    n.events.push(.Transfer { id: n.outgoing[k].clip.meta.id.clone(), to: n.outgoing[k].to.clone(), done: n.outgoing[k].acked, total: n.outgoing[k].clip.payload.len(), state })
+}
+
+/// Queues a clip for one device. `pump` sends it.
+priv fn send_clip(mut n: Node, to: str, clip: buddyclip.protocol.Clip, live: bool, now: u64) {
+    let at = n.outgoing.len()
+    // A line of text doesn't wait behind a video.
+    let small = clip.payload.len() <= 2 * PIECE
+    for k in 0..n.outgoing.len() {
+        if n.outgoing[k].to == to && n.outgoing[k].clip.meta.id == clip.meta.id { return }
+        let waits = !n.outgoing[k].live || (small && n.outgoing[k].clip.payload.len() > 2 * PIECE)
+        if live && waits && at == n.outgoing.len() { at = k }
+    }
+    if n.outgoing.len() >= MAX_OUTGOING {
+        tell(mut n, 0, .Failed)
+        let _ = try n.outgoing.remove(0)
+        if at > 0 { at -= 1 }
+    }
+    let _ = try n.outgoing.insert(at, Outgoing { to: to.clone(), clip: clip.clone(), live, since_ms: now })
+    tell(mut n, at, if route(n, to) is .None { .Waiting } else { .Moving })
+}
+
+/// Sends what fits, one clip at a time for each device.
+priv fn pump(mut n: Node, now: u64) needs { Host } {
+    let busy: Vec<str> = []
+    let k: u64 = 0
+    while k < n.outgoing.len() {
+        if n.outgoing[k].since_ms + LIVE_MS < now {
+            tell(mut n, k, .Failed)
+            let _ = try n.outgoing.remove(k)
+            continue
+        }
+        let to = n.outgoing[k].to.clone()
+        // Stay on the connection it started on, while that one lives.
+        let on = index_of(n, n.outgoing[k].token)
+        let way = if on is .Some(c) && !n.conns[c].dead { on } else { route(n, to) }
+        if way is .Some(i) && !busy.contains(to) {
+            busy.push(to)
+            if n.conns[i].level < 3 {
+                if send_whole(mut n, k, i, now) { continue }
+            } else {
+                send_pieces(mut n, k, i, now)
+            }
+            flush(mut n, i)
+        }
+        k += 1
+    }
+}
+
+/// True when there is nothing left to wait for.
+priv fn send_whole(mut n: Node, k: u64, i: u64, now: u64) -> bool needs { Host } {
+    if n.outgoing[k].token == n.conns[i].token { return false }
+    n.outgoing[k].token = n.conns[i].token
+    n.outgoing[k].sent = WHOLE
+    n.outgoing[k].acked = 0
+    n.outgoing[k].moved_ms = now
+    enqueue(mut n.conns[i], .ClipPush(n.outgoing[k].clip.clone()))
+    tell(mut n, k, .Moving)
+    if n.conns[i].level >= 2 { return false }
+    // 0.1.x doesn't always answer.
+    flush(mut n, i)
+    tell(mut n, k, .Done)
+    let _ = try n.outgoing.remove(k)
+    true
+}
+
+priv fn send_pieces(mut n: Node, k: u64, i: u64, now: u64) {
+    if n.outgoing[k].token != n.conns[i].token {
+        n.outgoing[k].token = n.conns[i].token
+        n.outgoing[k].steady = n.outgoing[k].acked == 0
+        n.outgoing[k].sent = n.outgoing[k].acked
+        n.outgoing[k].moved_ms = now
+        n.outgoing[k].marks = []
+        tell(mut n, k, .Moving)
+    }
+    let total = n.outgoing[k].clip.payload.len()
+    let limit = if n.outgoing[k].steady { n.outgoing[k].window } else { PIECE }
+    if n.outgoing[k].sent == n.outgoing[k].acked { n.outgoing[k].moved_ms = now }
+    while n.outgoing[k].sent < total && n.outgoing[k].sent - n.outgoing[k].acked < limit {
+        let from = n.outgoing[k].sent
+        let end = std.num.min(from + PIECE, total)
+        let part = std.bytes.Bytes.with_capacity(end - from)
+        part.push_bytes(n.outgoing[k].clip.payload.view_of()[from..end])
+        let head = buddyclip.protocol.Piece {
+            id: n.outgoing[k].clip.meta.id.clone(),
+            offset: from,
+            live: n.outgoing[k].live,
+            age_ms: now - std.num.min(now, n.outgoing[k].clip.meta.created_at_ms),
+            meta: if from == 0 { .Some(n.outgoing[k].clip.meta.clone()) } else { .None },
+        }
+        enqueue(mut n.conns[i], .Piece { head: move head, bytes: std.bytes.Bytes.into_vec(move part) })
+        n.outgoing[k].sent = end
+        n.outgoing[k].marks.push(Mark { end, at_ms: now })
+    }
+}
+
+/// The other side has `g.offset` bytes.
+priv fn got(mut n: Node, from: str, g: buddyclip.protocol.Got, now: u64) {
+    for k in 0..n.outgoing.len() {
+        if n.outgoing[k].to != from || n.outgoing[k].clip.meta.id != g.id { continue }
+        let total = n.outgoing[k].clip.payload.len()
+        if g.offset >= total {
+            n.outgoing[k].acked = total
+            tell(mut n, k, .Done)
+            let _ = try n.outgoing.remove(k)
+            return
+        }
+        if n.outgoing[k].token == 0 { return }
+        n.outgoing[k].moved_ms = now
+        if g.again || !n.outgoing[k].steady || g.offset > n.outgoing[k].sent {
+            n.outgoing[k].steady = true
+            n.outgoing[k].acked = std.num.min(g.offset, total)
+            n.outgoing[k].sent = n.outgoing[k].acked
+            n.outgoing[k].marks = []
+        } else if g.offset > n.outgoing[k].acked {
+            n.outgoing[k].acked = g.offset
+            let took: u64 = 0
+            let keep: Vec<Mark> = []
+            for m in n.outgoing[k].marks {
+                if m.end <= g.offset { took = now - std.num.min(now, m.at_ms) } else { keep.push(m) }
+            }
+            n.outgoing[k].marks = move keep
+            let w = n.outgoing[k].window
+            if took < 400 { n.outgoing[k].window = std.num.min(w + PIECE, MAX_WINDOW) }
+            if took > 1_200 { n.outgoing[k].window = std.num.max(w - PIECE, MIN_WINDOW) }
+        }
+        tell(mut n, k, .Moving)
+        return
+    }
+}
+
+/// Adds a piece to the clip it belongs to, and answers with how much of it is here.
+priv fn take_piece(mut n: Node, i: u64, from: str, move head: buddyclip.protocol.Piece, bytes: [u8], now: u64) needs { Host } {
+    let id = head.id.clone()
+    if has_seen(n, id) {
+        enqueue(mut n.conns[i], .Got(buddyclip.protocol.Got { id: move id, offset: WHOLE }))
+        return
+    }
+    let at: Option<u64> = .None
+    for k in 0..n.incoming.len() {
+        if n.incoming[k].id == id && n.incoming[k].from == from { at = .Some(k) }
+    }
+    if at is .None && head.offset == 0 && head.meta is .Some(meta) {
+        if meta.id != id || meta.byte_len > buddyclip.protocol.MAX_PAYLOAD || meta.byte_len == 0 {
+            n.conns[i].dead = true
+            return
+        }
+        // A device sends one at a time, two when something newer goes first.
+        if n.incoming.len() >= MAX_INCOMING { let _ = try n.incoming.remove(0) }
+        at = .Some(n.incoming.len())
+        // From here on its time is told by our clock.
+        let ours = buddyclip.protocol.Meta { created_at_ms: now - std.num.min(now, head.age_ms), ..meta.clone() }
+        n.incoming.push(Incoming { id: id.clone(), from: from.clone(), meta: move ours, live: head.live, began_ms: now, touched_ms: now, payload: std.bytes.Bytes.new() })
+    }
+    let .Some(k) = at else {
+        enqueue(mut n.conns[i], .Got(buddyclip.protocol.Got { id: move id, offset: 0, again: true }))
+        return
+    }
+    let have = n.incoming[k].payload.len()
+    let total = n.incoming[k].meta.byte_len
+    n.incoming[k].touched_ms = now
+    if head.offset != have {
+        enqueue(mut n.conns[i], .Got(buddyclip.protocol.Got { id: move id, offset: have, again: head.offset > have }))
+        return
+    }
+    if bytes.len > total - have {
+        n.conns[i].dead = true
+        return
+    }
+    n.incoming[k].payload.push_bytes(bytes)
+    let now_have = n.incoming[k].payload.len()
+    if now_have < total {
+        enqueue(mut n.conns[i], .Got(buddyclip.protocol.Got { id: move id, offset: now_have }))
+        return
+    }
+    let whole = try buddyclip.protocol.Clip.checked(n.incoming[k].meta.clone(), n.incoming[k].payload)
+    let live = n.incoming[k].live
+    let began = n.incoming[k].began_ms
+    let _ = try n.incoming.remove(k)
+    match move whole {
+        .Ok(clip) => {
+            enqueue(mut n.conns[i], .Got(buddyclip.protocol.Got { id: move id, offset: total }))
+            accept_clip(mut n, move clip, from, live, now, began)
+        }
+        .Err(_) => enqueue(mut n.conns[i], .Got(buddyclip.protocol.Got { id: move id, offset: 0, again: true }))
+    }
+}
+
+/// A whole clip is here. `began` is when its first byte arrived: a slow network doesn't make it old.
+priv fn accept_clip(mut n: Node, move clip: buddyclip.protocol.Clip, from: str, live: bool, now: u64, began: u64) needs { Host } {
+    if clip.meta.origin_device_id == n.cfg.device_id || has_seen(n, clip.meta.id) { return }
+    let made = std.num.min(clip.meta.created_at_ms, now)
+    clip.meta.created_at_ms = made
+    let newest: u64 = 0
+    for c in n.history { newest = std.num.max(newest, c.meta.created_at_ms) }
+    let is_new = remember(mut n, clip, live)
+    if clip.meta.beam_id.is_some() {
+        n.events.push(.ClipArrived { clip: move clip, fresh: true })
+    } else if is_new {
+        relay(mut n, clip, from, clip.meta.origin_device_id, now)
+        // It goes on the clipboard unless something newer was copied meanwhile, or it is just history.
+        let fresh = made >= newest && (made + FRESH_MS > began || (live && made + LIVE_MS > now))
+        n.events.push(.ClipArrived { clip: move clip, fresh })
+    }
 }
 
 priv fn has_seen(n: Node, id: str) -> bool {
@@ -675,12 +996,16 @@ priv fn has_seen(n: Node, id: str) -> bool {
     false
 }
 
-/// Adds a clip to history. False when we already have it, or it was cleared.
-priv fn remember(mut n: Node, clip: buddyclip.protocol.Clip) -> bool {
+/// Adds a clip to history. False when we already have it, or it was cleared. The same content as
+/// the newest clip counts as having it, unless a person sent it again.
+priv fn remember(mut n: Node, clip: buddyclip.protocol.Clip, again: bool) -> bool {
     if clip.meta.created_at_ms <= n.cleared_ms || has_seen(n, clip.meta.id) { return false }
     n.seen.push(clip.meta.id.clone())
     if n.seen.len() > 256 { let _ = try n.seen.remove(0) }
-    if n.history.len() > 0 && n.history[0].meta.content_hash == clip.meta.content_hash { return false }
+    if n.history.len() > 0 && n.history[0].meta.content_hash == clip.meta.content_hash {
+        if !again { return false }
+        let _ = try n.history.remove(0)
+    }
     let _ = try n.history.insert(0, clip.clone())
     let total: u64 = 0
     let keep: u64 = 0
@@ -785,7 +1110,7 @@ priv fn introduced(mut n: Node, i: u64, id: buddyclip.protocol.Identity) needs {
     if level >= 2 || we_called { enqueue(mut n.conns[i], sync_request(n)) }
     if level < 2 {
         let waiting = std.mem.replace(mut n.unsent, .None)
-        if waiting is .Some(clip) { enqueue(mut n.conns[i], .ClipPush(clip.clone())) }
+        if waiting is .Some(clip) { send_clip(mut n, id.device_id, clip, false, buddyclip.channel.now_ms()) }
     }
 
     // A device that accepts connections is worth remembering and telling the others about.
@@ -807,7 +1132,7 @@ priv fn introduced(mut n: Node, i: u64, id: buddyclip.protocol.Identity) needs {
     }
 }
 
-priv fn on_message(mut n: Node, i: u64, move m: buddyclip.protocol.Message, now: u64) needs { Host } {
+priv fn on_message(mut n: Node, i: u64, move m: buddyclip.protocol.Message, now: u64, began: u64) needs { Host } {
     if n.conns[i].stage == .WaitIdentity {
         match m {
             .Identify(id) => introduced(mut n, i, id)
@@ -819,23 +1144,21 @@ priv fn on_message(mut n: Node, i: u64, move m: buddyclip.protocol.Message, now:
     match move m {
         .ClipPush(clip) => {
             enqueue(mut n.conns[i], .ClipAck(clip.meta.id.clone()))
-            if clip.meta.origin_device_id == n.cfg.device_id { return }
-            let is_new = remember(mut n, clip)
-            if clip.meta.beam_id.is_some() {
-                n.events.push(.ClipArrived { clip: move clip, fresh: true })
-            } else if is_new {
-                let _ = relay(mut n, clip, from, clip.meta.origin_device_id)
-                let fresh = clip.meta.created_at_ms + FRESH_MS > now
-                n.events.push(.ClipArrived { clip: move clip, fresh })
-            }
+            accept_clip(mut n, move clip, from, false, now, began)
         }
+        .Piece { head, bytes } => take_piece(mut n, i, from, move head, bytes, now)
+        .Got(g) => got(mut n, from, g, now)
+        // How versions before 0.3 say a clip is there.
+        .ClipAck(id) => got(mut n, from, buddyclip.protocol.Got { id: move id, offset: WHOLE }, now)
         .ClipOffer(id) => {
             if !has_seen(n, id) { enqueue(mut n.conns[i], .ClipWant(id.clone())) }
         }
         .ClipWant(id) => {
+            let wanted: Vec<buddyclip.protocol.Clip> = []
             for c in n.history {
-                if c.meta.id == id && c.meta.beam_id.is_none() { enqueue(mut n.conns[i], .ClipPush(c.clone())) }
+                if c.meta.id == id && c.meta.beam_id.is_none() { wanted.push(c.clone()) }
             }
+            for c in wanted { send_clip(mut n, from, c, false, now) }
         }
         .SyncRequest(s) => {
             let limit = std.num.clamp(s.limit, 1, MAX_HISTORY)
@@ -847,13 +1170,13 @@ priv fn on_message(mut n: Node, i: u64, move m: buddyclip.protocol.Message, now:
                 if send.len() < limit { send.push(c.clone()) }
             }
             // Oldest first, so the newest ends up on top.
-            while (try send.pop()).ok() is .Some(c) { enqueue(mut n.conns[i], .ClipPush(c.clone())) }
+            while (try send.pop()).ok() is .Some(c) { send_clip(mut n, from, c, false, now) }
         }
         // A clear dated in the future would swallow clips nobody has copied yet.
         .HistoryClear(at) => forget_until(mut n, std.num.min(at, now), from)
         .Roster(entries) => learn(mut n, entries, from)
         .Beam(signal) => n.events.push(.BeamSignal { from: move from, signal: signal.clamped() })
         .Ping(ms) => enqueue(mut n.conns[i], .Pong(ms))
-        .Pong(_) | .ClipAck(_) | .Identify(_) | .Failed(_) | .Unknown(_) => {}
+        .Pong(_) | .Identify(_) | .Failed(_) | .Unknown(_) => {}
     }
 }

@@ -56,6 +56,9 @@ data class Report(
     val near: Boolean = false,
     val ok: Boolean = true,
     @SerialName("at_ms") val atMs: Long = 0,
+    val state: String = "",
+    val done: Long = 0,
+    val total: Long = 0,
 )
 
 @Serializable

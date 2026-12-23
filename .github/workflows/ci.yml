@@ -29,3 +29,5 @@ jobs:
           cd blood && "$HOME/.blood/bin/blood" pkg fetch
       - run: cd blood && blood check && blood test
       - run: cd blood && blood build linux -o ../buddyclip && tests/setup.sh ../buddyclip
+      - name: A photo over bad Wi-Fi
+        run: blood/tests/slow.sh ./buddyclip

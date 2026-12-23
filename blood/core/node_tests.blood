@@ -121,3 +121,29 @@ test "a stranger with another key never gets in, and offline copies arrive later
         for n in mut all { n.close() }
     }
 }
+
+test "sending the same thing again sends it again, and pieces from a lost connection aren't sent twice" {
+    provide { Live } {
+        let all: Vec<Node> = [device("laptop", 19495, [])?, device("phone", 19496, ["127.0.0.1:19495"])?]
+        let seen: Vec<Vec<Event>> = [[], []]
+        run(mut all, mut seen, 30)?
+        let bytes = std.bytes.Bytes.new()
+        for i in 0..200_000u64 { bytes.push_u64_be(i) }
+        let photo = std.bytes.Bytes.into_vec(move bytes)
+        for id in ["first", "second"] {
+            assert all[1].share(buddyclip.protocol.Clip.new(id, buddyclip.channel.now_ms(), "phone", "phone", "image/png", photo.clone())?)
+            run(mut all, mut seen, 60)?
+        }
+        assert clips(seen[0]) == ["first", "second"]
+        let moved: u64 = 0
+        let done: u64 = 0
+        for e in seen[1] {
+            if e is .Transfer { state, .. } {
+                if state == .Done { done += 1 }
+                if state == .Moving { moved += 1 }
+            }
+        }
+        assert done == 2 && moved > 10
+        for n in mut all { n.close() }
+    }
+}

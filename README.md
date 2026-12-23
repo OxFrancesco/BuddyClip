@@ -18,6 +18,8 @@ When you drag an item off the phone screen, a beam of coral dots carries it to t
 
 From Linux, run `buddyclip beam FILE` to send a file to your phone. Files save to Downloads, and pictures go to the phone's clipboard. Each item can be up to 16 MB.
 
+Photos you send from the phone are resized to at most 2048 pixels, so they arrive faster. Choose a photo under Files to send the original. If the connection drops, a transfer continues where it stopped.
+
 BuddyClip uses Bluetooth to detect nearby paired devices and show the closest one as your target in the Android app. To turn Bluetooth off on Linux, add `bluetooth = false` to `~/.config/buddyclip/config.toml`.
 
 ## Requirements

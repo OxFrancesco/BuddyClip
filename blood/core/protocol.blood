@@ -2,10 +2,10 @@
 ///
 /// Every message is one tag byte followed by JSON, eight raw bytes, or a clip. Tags up to 0x08
 /// are BuddyClip 0.1.x. Those versions hang up on a tag they don't know, so newer messages
-/// only go to devices that announce feature level 2.
+/// only go to devices that announce the feature level that brought them.
 namespace buddyclip.protocol
 
-pub const FEATURE_LEVEL: u8 = 2
+pub const FEATURE_LEVEL: u8 = 3
 pub const DEFAULT_PORT: u16 = 9455
 /// 16 MiB, enough for a phone photo or a full-screen PNG.
 pub const MAX_PAYLOAD: u64 = 16_777_216
@@ -25,6 +25,8 @@ const T_ROSTER: u8 = 0x10
 const T_OFFER: u8 = 0x11
 const T_WANT: u8 = 0x12
 const T_BEAM: u8 = 0x13
+const T_PIECE: u8 = 0x14
+const T_GOT: u8 = 0x15
 
 @derive(std.Json, Eq, Show)
 pub struct Identity {
@@ -72,6 +74,28 @@ pub struct Meta {
 pub struct Clip {
     pub meta: Meta
     pub payload: Vec<u8>
+}
+
+/// Says which part of a clip the bytes after it are. Clips travel in pieces, so a slow
+/// connection shows progress, stays responsive, and picks up where it broke off.
+@derive(std.Json, Eq, Show)
+pub struct Piece {
+    pub id: str
+    pub offset: u64
+    /// Someone sent this just now, so it belongs on the clipboard however long it takes.
+    pub live: bool = false
+    /// How long ago it was copied. Two devices' clocks rarely agree.
+    pub age_ms: u64 = 0
+    /// Describes the whole clip. Only with the first piece.
+    @std.Json(omit_empty) pub meta: Option<Meta> = .None
+}
+
+/// How much of a clip has arrived. `again` asks to continue from there.
+@derive(std.Json, Eq, Show)
+pub struct Got {
+    pub id: str
+    pub offset: u64
+    pub again: bool = false
 }
 
 @derive(std.Json, Copy, Eq, Show)
@@ -131,6 +155,8 @@ pub enum Message {
     ClipOffer(str)
     ClipWant(str)
     Beam(Beam)
+    Piece { head: Piece, bytes: Vec<u8> }
+    Got(Got)
     /// From a newer version. Ignored.
     Unknown(u8)
 }
@@ -148,6 +174,7 @@ pub enum Error {
 /// The lowest feature level that understands `m`.
 pub fn Message.level(m: Message) -> u8 {
     match m {
+        .Piece { .. } | .Got(_) => 3
         .Roster(_) | .ClipOffer(_) | .ClipWant(_) | .Beam(_) | .Unknown(_) => 2
         _ => 1
     }
@@ -248,6 +275,14 @@ pub fn Message.encode(m: Message, mut out: std.bytes.Bytes) fails { Error } {
         .ClipOffer(id) => put_json(mut out, T_OFFER, ClipRef { clip_id: id.clone() })
         .ClipWant(id) => put_json(mut out, T_WANT, ClipRef { clip_id: id.clone() })
         .Beam(b) => put_json(mut out, T_BEAM, b)
+        .Piece { head, bytes } => {
+            let about = std.json.encode(head)
+            out.push_byte(T_PIECE)
+            out.push_u32_be(about.len().to_u32())
+            out.push_str(about)
+            out.push_bytes(bytes)
+        }
+        .Got(g) => put_json(mut out, T_GOT, g)
         .Unknown(_) => { fail .BadJson }
     }
 }
@@ -265,21 +300,40 @@ priv fn get_time(body: [u8]) -> u64 fails { Error } {
     v
 }
 
-priv fn get_clip(body: [u8]) -> Clip fails { Error } {
+/// Where the JSON in front of raw bytes ends.
+priv fn split(body: [u8]) -> u64 fails { Error } {
     if body.len < 4 { fail .Truncated }
     let n = (body[0].to_u64() << 24) | (body[1].to_u64() << 16) | (body[2].to_u64() << 8) | body[3].to_u64()
     if body.len - 4 < n { fail .Truncated }
-    let meta: Meta = get_json(body[4..4 + n])?
-    let payload = body[4 + n..body.len]
+    4 + n
+}
+
+priv fn copy_of(from: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(from.len)
+    b.push_bytes(from)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn get_piece(body: [u8]) -> Message fails { Error } {
+    let at = split(body)?
+    let head: Piece = get_json(body[4..at])?
+    .Piece { head: move head, bytes: copy_of(body[at..body.len]) }
+}
+
+priv fn get_clip(body: [u8]) -> Clip fails { Error } {
+    let at = split(body)?
+    Clip.checked(get_json(body[4..at])?, body[at..body.len])?
+}
+
+/// A received clip, once its payload is what its description says.
+pub fn Clip.checked(move meta: Meta, payload: [u8]) -> Clip fails { Error } {
     if payload.len > MAX_PAYLOAD { fail .TooLarge }
     if meta.byte_len != payload.len || meta.content_hash != content_hash(meta.mime_type, payload) { fail .BadClip }
     let name: Option<str> = match meta.file_name {
         .Some(n) => .Some(safe_file_name(n))
         .None => .None
     }
-    let bytes = std.bytes.Bytes.with_capacity(payload.len)
-    bytes.push_bytes(payload)
-    Clip { meta: Meta { file_name: move name, ..meta }, payload: std.bytes.Bytes.into_vec(move bytes) }
+    Clip { meta: Meta { file_name: move name, ..meta }, payload: copy_of(payload) }
 }
 
 pub fn Message.decode(frame: [u8]) -> Message fails { Error } {
@@ -298,6 +352,8 @@ pub fn Message.decode(frame: [u8]) -> Message fails { Error } {
         T_OFFER => .ClipOffer(get_json<ClipRef>(body)?.clip_id)
         T_WANT => .ClipWant(get_json<ClipRef>(body)?.clip_id)
         T_BEAM => .Beam(get_json<Beam>(body)?)
+        T_PIECE => get_piece(body)?
+        T_GOT => .Got(get_json<Got>(body)?)
         other => .Unknown(other)
     }
 }

@@ -3,7 +3,7 @@
 # files, and a beam with screenshots.
 #
 # Usage: desktop.sh BINARY OUTPUT_DIR
-# Needs sway, grim, wl-clipboard, and sudo once for two Tailscale-range loopback addresses.
+# Needs sway, grim, wl-clipboard, ffmpeg, and sudo once for two Tailscale-range loopback addresses.
 set -u
 HERE=$(realpath "$(dirname "$0")"); BIN=$(realpath "$1"); mkdir -p "$2"; OUT=$(realpath "$2"); WORK=$(mktemp -d); FAILED=0
 trap 'pkill -f "^$BIN daemon"; pkill -f "$WORK/sway.conf"; pkill -f "wl-paste --watch $BIN"; rm -rf "$WORK"' EXIT
@@ -45,10 +45,22 @@ wait $PHONE; check "the beam lands" "$(cat "$OUT/phone.log")" "landed"
 check "and is on the clipboard as a picture" "$(desk wl-paste --list-types | head -1)" "image/png"
 sleep 3
 cp "$HERE/photo.jpg" "$WORK/photo.jpg"
+desk wl-copy "something else"; sleep 0.6
 as other "$BIN" beam "$WORK/photo.jpg" > /dev/null
-check "a JPEG photo is offered as PNG too" "$(until_is 'desk wl-paste --list-types | head -1' image/jpeg; sleep 4; desk wl-paste --list-types | head -1)" "image/jpeg
-image/png"
+check "a JPEG photo is offered as PNG" "$(until_is 'desk wl-paste --list-types | head -1' image/png)" image/png
+check "and it is a real one" "$(desk wl-paste --type image/png | head -c 8 | tail -c 7 | tr -d '\r\n\032')" PNG
 check "and doesn't bounce back" "$(as other "$BIN" history | grep -c "^laptop: Image")" 0
+# While a big photo turns into PNG, something private is copied.
+ffmpeg -v error -y -f lavfi -i "testsrc2=size=2048x1536,noise=alls=40" -frames:v 1 -q:v 3 "$WORK/big.jpg"
+desk wl-copy "before"; sleep 0.6
+as other "$BIN" beam "$WORK/big.jpg" > /dev/null; until_is 'desk wl-paste --list-types | grep -c "^image/"' 1 > /dev/null
+desk sh -c 'printf hunter2 | wl-copy --type x-kde-passwordManagerHint'; sleep 3
+check "a photo doesn't replace a password copied after it" "$(desk wl-paste --list-types | head -1)" x-kde-passwordManagerHint
+as other "$BIN" beam "$WORK/big.jpg" > /dev/null
+check "a big photo becomes PNG" "$(until_is 'desk wl-paste --list-types | head -1' image/png)" image/png
+sleep 2.5; check "nothing we wrote is sent back" "$(as other "$BIN" history | grep -c "^laptop: Image")" 0
+check "no helper is left behind" "$(pgrep -fc "$BIN convert"; ps -o stat= --ppid "$(pgrep -P $SHELL_PID)" | grep -c Z)" "0
+0"
 LAPTOP=$(pgrep -P $SHELL_PID)
 grep -E "VmHWM|VmRSS" "/proc/$LAPTOP/status"
 kill -TERM "$LAPTOP"; wait $SHELL_PID; check "it stops cleanly" "$?" 0

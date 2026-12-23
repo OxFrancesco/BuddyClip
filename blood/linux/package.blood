@@ -1,7 +1,7 @@
 /// BuddyClip for Linux: a background service and its command line.
 Package {
     name: "buddyclip.linux"
-    version: "0.2.0"
+    version: "0.2.1"
     entry: "buddyclip.main"
     deps: [Dep { name: "buddyclip.core", caps: [.Net, .Random, .Clock, .Scheduler], allow_ffi: true }, Dep { name: "image", source: .Blood }, Dep { name: "toml", source: .Blood }]
     caps: [.Net, .Random, .Clock, .Env, .Stdio, .Fs, .Process, .Scheduler]

@@ -56,10 +56,13 @@ struct Report {
     @std.Json(omit_empty) from: str = ""
     @std.Json(omit_empty) signal: Option<buddyclip.protocol.Beam> = .None
     @std.Json(omit_empty) text: str = ""
+    @std.Json(omit_empty) state: str = ""
     level: f64 = 0.0
     near: bool = false
     ok: bool = true
     at_ms: u64 = 0
+    done: u64 = 0
+    total: u64 = 0
 }
 
 fn emit(r: Report, payload: [u8]) needs { Host } {
@@ -116,7 +119,7 @@ fn obey(mut e: Engine, c: Command, payload: [u8]) needs { Host, buddyclip.node.H
         match move made {
             .Ok(clip) => {
                 if c.file_name is .Some(f) { clip.meta.file_name = .Some(buddyclip.protocol.safe_file_name(f)) }
-                let ok = if c.cmd == "share" { let _ = e.node.share(clip); true } else { e.node.beam_drop(c.to, c.beam_id, move clip) }
+                let ok = if c.cmd == "share" { e.node.share(clip) } else { e.node.beam_drop(c.to, c.beam_id, move clip) }
                 emit(Report { event: "sent", text: c.id.clone(), from: c.beam_id.clone(), ok }, [])
             }
             .Err(_) => emit(Report { event: "sent", text: c.id.clone(), from: c.beam_id.clone(), ok: false }, [])
@@ -149,6 +152,10 @@ fn report(mut e: Engine) needs { Host, buddyclip.node.Host } {
             .KnownChanged => emit(Report { event: "known", known: e.node.known() }, [])
             .ClipArrived { clip, fresh } => {
                 emit(Report { event: "clip", meta: .Some(clip.meta.clone()), fresh }, clip.payload)
+            }
+            .Transfer { id, to, done, total, state } => {
+                let level: str = match state { .Waiting => "waiting", .Moving => "moving", .Done => "done", .Failed => "failed" }
+                emit(Report { event: "transfer", text: id.clone(), from: to.clone(), state: move level, done, total }, [])
             }
             .HistoryCleared(at) => emit(Report { event: "cleared", at_ms: at }, [])
             .BeamSignal { from, signal } => emit(Report { event: "beam", from: from.clone(), signal: .Some(signal.clone()) }, [])

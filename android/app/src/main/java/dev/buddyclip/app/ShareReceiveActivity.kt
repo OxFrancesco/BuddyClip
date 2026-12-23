@@ -29,7 +29,9 @@ class ShareReceiveActivity : Activity() {
         }
         // Read before finishing: the permission to read a shared file ends with this activity.
         thread {
-            say(send(uris))
+            val message = send(uris)
+            // With BuddyClip open behind this, its own strip shows the progress.
+            if (!BuddyClipSyncService.onScreen.value || Transfers.all.value.isEmpty()) say(message)
             finish()
         }
     }
@@ -42,8 +44,8 @@ class ShareReceiveActivity : Activity() {
             ?: return "No connected device can take files right now"
         for (item in items) {
             val named = if (item.name == null) SyncRepository.Held(item.mime, item.bytes, "Photo.${if (item.mime == "image/png") "png" else "jpg"}") else item
-            SyncRepository.beam(to.id, UUID.randomUUID().toString(), named)
+            SyncRepository.beam(to.id, UUID.randomUUID().toString(), named, SyncRepository.expect(to, null, isFile = !item.mime.startsWith("image/")))
         }
-        return "Sent to ${to.name}"
+        return Sent.Sending(to.name).message()
     }
 }

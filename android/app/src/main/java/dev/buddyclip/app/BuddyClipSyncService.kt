@@ -16,15 +16,31 @@ import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.launch
 
 /** Keeps the connection to the other devices open while the app is in the background. */
 class BuddyClipSyncService : Service() {
     private var watching: ConnectivityManager.NetworkCallback? = null
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     override fun onCreate() {
         super.onCreate()
         channels(this)
         watchNetwork()
+        scope.launch {
+            combine(Transfers.all, onScreen) { all, seen -> if (seen) emptyList() else all }.conflate().collect { all ->
+                showSending(all)
+                delay(300) // Android drops notifications that change more often
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -42,7 +58,19 @@ class BuddyClipSyncService : Service() {
         return START_STICKY
     }
 
+    /** For what was sent from another app. In BuddyClip itself, the screen shows it. */
+    private fun showSending(all: List<Transfer>) {
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+        if (all.isEmpty()) return nm.cancel(SENDING_ID)
+        val over = all.all { it.isOver }
+        val share = (all.share() * 100).toInt()
+        val n = notification(all.words(), SENDING).setOngoing(!over).setLargeIcon(all.last().picture)
+        if (over) n.setTimeoutAfter(3_000) else n.setProgress(100, share, share == 0)
+        runCatching { nm.notify(SENDING_ID, n.build()) }
+    }
+
     override fun onDestroy() {
+        scope.cancel()
         watching?.let { runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it) } }
         SyncRepository.stop()
         super.onDestroy()
@@ -66,8 +94,12 @@ class BuddyClipSyncService : Service() {
     companion object {
         private const val STATUS = "buddyclip_status_v3"
         private const val CLIPS = "buddyclip_clips"
+        private const val SENDING = "buddyclip_sending"
         private const val STATUS_ID = 1001
         private const val CLIP_ID = 1002
+        private const val SENDING_ID = 1004 // 1003 is CopyPromptNotifier's
+
+        val onScreen = MutableStateFlow(false)
 
         fun start(context: Context) {
             if (!SyncRepository.config.value.isPaired) return
@@ -136,6 +168,7 @@ class BuddyClipSyncService : Service() {
                 setShowBadge(false)
             }
             nm.createNotificationChannel(quiet(STATUS, "Background sync", NotificationManager.IMPORTANCE_MIN, "Android requires this while BuddyClip stays connected. You can turn it off."))
+            nm.createNotificationChannel(quiet(SENDING, "Sending", NotificationManager.IMPORTANCE_LOW, "Progress of what you send from other apps"))
             nm.createNotificationChannel(quiet(CLIPS, "Arrivals", NotificationManager.IMPORTANCE_DEFAULT, "When something arrives from another device"))
         }
     }

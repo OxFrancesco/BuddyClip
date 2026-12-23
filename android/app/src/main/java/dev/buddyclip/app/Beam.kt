@@ -60,7 +60,7 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /** Something on screen that can be picked up. */
-class Item(val picture: Bitmap?, val load: suspend () -> SyncRepository.Held?)
+class Item(val picture: Bitmap?, val isFile: Boolean = false, val load: suspend () -> SyncRepository.Held?)
 
 /** The phone's part of the beam: what is in the hand, where it is, and who it is going to. */
 @Stable
@@ -149,6 +149,8 @@ class BeamHand(private val scope: CoroutineScope, still: Boolean) {
         val to = target
         val load = loading
         val beam = id
+        val picture = held?.picture
+        val isFile = held?.isFile == true
         held = null
         if (to == null) return
         if (pushed < 0.8f && !near) {
@@ -159,13 +161,15 @@ class BeamHand(private val scope: CoroutineScope, still: Boolean) {
         }
         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
         outgoing.release(beam)
+        val transfer = SyncRepository.expect(to, picture, isFile)
         scope.launch {
             val item = load?.await()
             if (item == null) {
+                Transfers.drop(transfer)
                 SyncRepository.signal(to.id, BeamSignal("cancel", beam))
                 message = "That can't be read, or is larger than 16 MB"
             } else {
-                SyncRepository.beam(to.id, beam, item)
+                SyncRepository.beam(to.id, beam, item, transfer)
             }
         }
     }

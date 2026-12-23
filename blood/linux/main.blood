@@ -171,12 +171,21 @@ priv fn daemon(folder: str) -> u8 needs { All } {
 /// Run by `wl-paste --watch` on every copy: reads the clipboard and hands it to the service.
 priv fn changed() -> u8 needs { All } {
     let state = std.text.ascii_lower_str(std.sys.Env.var("CLIPBOARD_STATE") ?? "data")
-    if state == "nil" || state == "clear" { return 0 }
+    let private: buddyclip.local.Head = buddyclip.local.Head { cmd: "private" }
+    if state == "nil" || state == "clear" { return ask(move private, []) }
     let folder = buddyclip.settings.folder()
     let settings = try { buddyclip.settings.load("$folder/config.toml")? } catch { _ => { return 1 } }
-    if state == "sensitive" && settings.skip_sensitive { return 0 }
-    let .Some(c) = buddyclip.clipboard.read(settings.sync_images, settings.skip_sensitive) else { return 0 }
+    if state == "sensitive" && settings.skip_sensitive { return ask(move private, []) }
+    let .Some(c) = buddyclip.clipboard.read(settings.sync_images, settings.skip_sensitive) else { return ask(move private, []) }
     ask(buddyclip.local.Head { cmd: "changed", mime: c.mime.clone() }, c.payload)
+}
+
+/// Run by the service: fetches the photo with this hash and gives it back as PNG.
+priv fn convert(hash: str) -> u8 needs { All } {
+    let got = buddyclip.local.ask(buddyclip.settings.socket_path(), buddyclip.local.Head { cmd: "photo", to: hash.clone() }, [])
+    let .Some(p) = got else { return 1 }
+    let png: Vec<u8> = try { image.png_encode(image.decode(p.payload, image.Caps.default())?)? } catch { _ => { return 1 } }
+    ask(buddyclip.local.Head { cmd: "converted", to: hash.clone() }, png)
 }
 
 pub fn main() -> u8 needs { buddyclip.service.System } { provide { buddyclip.overlay.Native } { dispatch() } }
@@ -190,6 +199,7 @@ priv fn dispatch() -> u8 needs { All } {
     }
     if cmd == "daemon" { return daemon(buddyclip.settings.folder()) }
     if cmd == "changed" { return changed() }
+    if cmd == "convert" && args.len() == 2 { return convert(args[1]) }
     // `init` was the first step in 0.1.x.
     if cmd == "pair" || cmd == "init" { return pair() }
     if cmd == "install-service" { return install() }
