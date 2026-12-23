@@ -319,15 +319,16 @@ private fun Machine(hand: BeamHand) {
 
 private fun symbol(platform: String?) = if (platform == "android" || platform == "ios") Glyph.Phone else Glyph.Laptop
 
-/** Shown only while Tailscale is off, because nothing works without it. */
+/** Shown when Tailscale is off and no device is on the same network either. */
 @Composable
 private fun TailscaleOff() {
     val address by SyncRepository.address.collectAsState()
+    val devices by SyncRepository.devices.collectAsState()
     val context = LocalContext.current
     // It takes a moment to find the address when the app starts.
     var waited by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { delay(1_500); waited = true }
-    if (address != null || !waited) return
+    if (address != null || devices.isNotEmpty() || !waited) return
     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp).height(48.dp), verticalAlignment = Alignment.CenterVertically) {
         Words("Tailscale is off", Modifier.weight(1f), color = Look.colors.warning)
         Action("Turn on", {

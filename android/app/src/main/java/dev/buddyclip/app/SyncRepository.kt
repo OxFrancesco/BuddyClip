@@ -200,7 +200,7 @@ object SyncRepository {
 
     private fun handle(r: Report, payload: ByteArray, onClip: (Clip, Boolean) -> Unit) {
         when (r.event) {
-            "listening" -> _address.value = r.text
+            "listening" -> _address.value = r.text.ifEmpty { null }
             "devices" -> {
                 _devices.value = r.devices
                 BuddyClipTileService.requestUpdate(app)

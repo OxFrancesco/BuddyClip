@@ -4,6 +4,10 @@
 /// keeps one open to every other paired device, so two phones work without a computer. Devices
 /// tell each other about the ones they know: pairing with one links you to all of them.
 ///
+/// Devices on the same local network also connect directly. Everything takes that way while it
+/// is there, and Tailscale when it isn't. Both sides call, because a computer's firewall often
+/// blocks calls from the local network. The handshake and encryption are the same either way.
+///
 /// One thread, no locks. The host calls `Node.step` in a loop, reads what happened from
 /// `Node.take_events`, and wakes the loop from another thread through the poller's waker.
 namespace buddyclip.node
@@ -22,6 +26,7 @@ const PIECE: u64 = 32_768
 /// How much may be on its way at once. Grows while answers come quickly, so a fast network is
 /// used fully and a slow one doesn't fill up and hold back everything else.
 const MIN_WINDOW: u64 = 65_536
+const FIRST_WINDOW: u64 = 131_072
 const MAX_WINDOW: u64 = 1_048_576
 /// No answer for this long while pieces are under way means the connection is stuck. A new one
 /// continues where it stopped.
@@ -36,7 +41,14 @@ const MAX_OUTGOING: u64 = 64
 const MAX_INCOMING: u64 = 4
 const MAX_AWAY: u64 = 16
 const MAX_OUTBOX: u64 = 2 * buddyclip.protocol.MAX_FRAME
-const LISTENER: u64 = 1
+/// Local addresses one device may have.
+const MAX_LOCAL: u64 = 8
+/// Callers from the local network that haven't proven who they are yet, together and from one
+/// address. Anyone there can try, and must not keep paired devices out.
+const MAX_STRANGERS: u64 = 32
+const MAX_FROM_ONE: u64 = 4
+/// Nobody says more than this before introducing themselves.
+const MAX_FIRST_FRAME: u64 = 65_536
 
 pub bundle Host = { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.os.Libc }
 
@@ -51,9 +63,11 @@ pub struct Config {
     /// Devices learned in earlier runs.
     pub known: Vec<buddyclip.protocol.Known> = []
     pub cleared_ms: u64 = 0
-    /// Listen here instead of on this device's Tailscale address.
+    /// Listen only here, instead of on this device's Tailscale and local addresses.
     pub address: Option<str> = .None
-    /// Tests only: accept 127.0.0.1 as if it were a Tailscale address.
+    /// Tests only: this device's local addresses.
+    pub local: Vec<str> = []
+    /// Tests only: accept 127.0.0.x as if it were Tailscale, and 127.0.1.x as a local network.
     pub allow_loopback: bool = false
 }
 
@@ -64,9 +78,12 @@ pub struct Peer {
     pub platform: str
     /// Whether this device understands beams.
     pub can_beam: bool
+    /// Whether it is connected over the local network.
+    pub is_local: bool = false
 }
 
 pub enum Event {
+    /// The Tailscale address this device can be called on, or empty when Tailscale went off.
     Listening(str)
     /// Devices connected or left. Read `Node.peers`.
     PeersChanged
@@ -102,7 +119,7 @@ priv struct Outgoing {
     acked: u64 = 0
     /// When the other side last answered.
     moved_ms: u64 = 0
-    window: u64 = 131_072
+    window: u64 = FIRST_WINDOW
     marks: Vec<Mark> = []
 }
 
@@ -123,9 +140,17 @@ priv struct Incoming {
 @derive(Copy, Eq)
 priv enum Stage { Connecting, WaitReply, WaitHello, WaitIdentity, Open }
 
+/// Where this device accepts connections.
+priv struct Door { fd: i32, token: u64, address: str, is_local: bool }
+
 priv struct Conn {
     fd: i32
     token: u64
+    /// On the other end.
+    remote: std.sys.Ipv4Addr
+    is_local: bool
+    /// This device's end, if it is on the local network. Without that address the connection is gone.
+    own: Option<std.sys.Ipv4Addr>
     stage: Stage
     /// The address we called, or empty when they called us.
     dialed: str
@@ -148,6 +173,8 @@ priv struct Conn {
 
 priv struct Target {
     address: str
+    /// On the local network. `device_id` is always known then.
+    is_local: bool = false
     device_id: str = ""
     next_ms: u64 = 0
     backoff_ms: u64 = 1_000
@@ -159,8 +186,8 @@ priv struct Target {
 pub struct Node {
     priv cfg: Config
     priv poll: std.sys.Poller
-    priv listener: i32 = -1
-    priv listening_on: str = ""
+    priv doors: Vec<Door> = []
+    priv has_tailnet: bool = false
     priv conns: Vec<Conn> = []
     priv targets: Vec<Target> = []
     priv known: Vec<buddyclip.protocol.Known> = []
@@ -191,7 +218,7 @@ pub fn Node.watch(mut n: Node, fd: i32, token: u64) needs { std.sys.Poll } fails
 
 pub fn Node.take_ready(mut n: Node) -> Vec<u64> { std.mem.replace(mut n.host_ready, []) }
 
-/// Whether `ip` belongs to Tailscale (100.64.0.0/10). Nothing else is ever dialled or accepted.
+/// Whether `ip` belongs to Tailscale (100.64.0.0/10).
 pub fn is_tailnet(ip: std.sys.Ipv4Addr) -> bool { (ip.bits() >> 22) == 401 }
 
 /// This device's own Tailscale address, or none while Tailscale is off. Reads the network
@@ -204,9 +231,46 @@ pub fn tailnet_address() -> Option<std.sys.Ipv4Addr> needs { std.sys.Net } {
     .None
 }
 
+/// Whether `ip` is a home or office address (10/8, 172.16/12, 192.168/16). Nothing public is
+/// ever dialled or accepted.
+pub fn is_private(ip: std.sys.Ipv4Addr) -> bool {
+    let b = ip.bits()
+    (b >> 24) == 10 || (b >> 20) == 2753 || (b >> 16) == 49_320
+}
+
+priv fn is_local_ip(cfg: Config, ip: std.sys.Ipv4Addr) -> bool {
+    is_private(ip) || (cfg.allow_loopback && (ip.bits() >> 8) == 8_323_073)
+}
+
+/// A guess, because the system doesn't say how big a network is: most are a /24, some routers
+/// make a /22. A wrong guess only costs a call nobody answers.
+priv fn is_same_network(a: std.sys.Ipv4Addr, b: std.sys.Ipv4Addr) -> bool { (a.bits() >> 10) == (b.bits() >> 10) }
+
+/// The address in `HOST:PORT`, if it is one a device can have on a local network.
+priv fn local_ip(cfg: Config, address: str) -> Option<std.sys.Ipv4Addr> {
+    let addr = std.sys.SocketAddr.parse(address) ?? std.sys.SocketAddr.unspecified(0)
+    match addr.ip() {
+        .V4(ip) => if addr.port() != 0 && is_local_ip(cfg, ip) { .Some(ip) } else { .None }
+        .V6(_) => .None
+    }
+}
+
+/// This device's address on the network where `ip` could be.
+priv fn beside(n: Node, ip: std.sys.Ipv4Addr) -> Option<std.sys.Ipv4Addr> {
+    let near: Option<std.sys.Ipv4Addr> = .None
+    for d in n.doors {
+        if !d.is_local { continue }
+        let .Some(own) = local_ip(n.cfg, d.address) else { continue }
+        if own == ip { return .None } // that would be calling ourselves
+        if is_same_network(own, ip) { near = .Some(own) }
+    }
+    near
+}
+
+/// Whether Tailscale may take us to `addr`.
 priv fn allowed(cfg: Config, addr: std.sys.SocketAddr) -> bool {
     match addr.ip() {
-        .V4(ip) => is_tailnet(ip) || (cfg.allow_loopback && (ip.bits() >> 24) == 127)
+        .V4(ip) => is_tailnet(ip) || (cfg.allow_loopback && (ip.bits() >> 8) == 8_323_072)
         .V6(_) => false
     }
 }
@@ -236,17 +300,25 @@ pub fn Node.known(n: Node) -> Vec<buddyclip.protocol.Known> { n.known.clone() }
 /// Newest first.
 pub fn Node.history(n: Node) -> [buddyclip.protocol.Clip] { n.history.view_of() }
 
-pub fn Node.listening_on(n: Node) -> str { n.listening_on.clone() }
+/// Its Tailscale address, or empty while Tailscale is off.
+pub fn Node.listening_on(n: Node) -> str {
+    for d in n.doors {
+        if !d.is_local { return d.address.clone() }
+    }
+    ""
+}
 
 pub fn Node.peers(n: Node) -> Vec<Peer> {
     let out: Vec<Peer> = []
     for c in n.conns {
         if c.stage != .Open || c.dead { continue }
         let listed = false
-        for p in out {
-            if p.device_id == c.peer.device_id { listed = true }
+        for p in mut out {
+            if p.device_id != c.peer.device_id { continue }
+            listed = true
+            if c.is_local { p.is_local = true }
         }
-        if !listed { out.push(c.peer.clone()) }
+        if !listed { out.push(Peer { is_local: c.is_local, ..c.peer.clone() }) }
     }
     out
 }
@@ -302,7 +374,7 @@ pub fn Node.close(mut n: Node) needs { Host } {
         c.dead = true
     }
     sweep(mut n)
-    stop_listening(mut n)
+    while n.doors.len() > 0 { shut(mut n, 0) }
     let _ = try std.sys.Poll.close(mut n.poll)
 }
 
@@ -310,14 +382,21 @@ pub fn Node.close(mut n: Node) needs { Host } {
 pub fn Node.step(mut n: Node, timeout_ms: u64) needs { Host } fails { std.sys.IoError } {
     let now = buddyclip.channel.now_ms()
     keep_listening(mut n, now)
+    // What broke because this device changed networks continues the other way at once.
+    sweep(mut n)
+    pump(mut n, now)
     dial_due(mut n, now)
     let ready = std.mem.replace(mut n.ready, [])
     let _ = std.sys.Poll.wait(mut n.poll, mut ready, .Some(patience(n, now, timeout_ms) * 1_000_000))?
     let after = buddyclip.channel.now_ms()
     for e in ready {
         if e.token == std.sys.WAKE_TOKEN { continue }
-        if e.token.raw == LISTENER {
-            accept_all(mut n, after)
+        let door: Option<u64> = .None
+        for k in 0..n.doors.len() {
+            if n.doors[k].token == e.token.raw { door = .Some(k) }
+        }
+        if door is .Some(k) {
+            accept_all(mut n, k, after)
             continue
         }
         if e.token.raw >= HOST_TOKEN {
@@ -345,7 +424,7 @@ priv fn patience(n: Node, now: u64, limit_ms: u64) -> u64 {
         if is_stoppable(o) { until = std.num.min(until, o.moved_ms + STALL_MS + 1) }
     }
     for t in n.targets {
-        if t.retired || is_dialing(n, t.address) || (!t.device_id.is_empty() && is_open(n, t.device_id)) { continue }
+        if is_settled(n, t) { continue }
         until = std.num.min(until, t.next_ms)
     }
     if until > now { until - now } else { 1 }
@@ -360,49 +439,89 @@ priv fn index_of(n: Node, token: u64) -> Option<u64> {
     .None
 }
 
-priv fn stop_listening(mut n: Node) needs { Host } {
-    if n.listener < 0 { return }
-    let _ = try std.sys.Poll.deregister(mut n.poll, n.listener)
-    let fd = std.os.from_raw(n.listener)
+priv fn shut(mut n: Node, k: u64) needs { Host } {
+    let _ = try std.sys.Poll.deregister(mut n.poll, n.doors[k].fd)
+    let fd = std.os.from_raw(n.doors[k].fd)
     std.sys.Net.close_quiet(move fd)
-    n.listener = -1
-    n.listening_on = ""
+    let _ = try n.doors.remove(k)
 }
 
-/// Follows this device's Tailscale address as Tailscale goes on and off.
+priv fn local_doors(n: Node) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in n.doors { if d.is_local { out.push(d.address.clone()) } }
+    out
+}
+
+/// Follows this device's addresses as Tailscale goes on and off and it changes networks.
 priv fn keep_listening(mut n: Node, now: u64) needs { Host } {
     if now < n.check_address_ms { return }
     n.check_address_ms = now + 5_000
-    let host: str = match n.cfg.address {
-        .Some(a) => a.clone()
-        .None => match tailnet_address() {
-            .Some(ip) => ip.text()
-            .None => ""
+    let tailnet: Vec<str> = []
+    let local: Vec<str> = []
+    if n.cfg.address is .Some(a) {
+        tailnet.push("$a:${n.cfg.port}")
+        for l in n.cfg.local { local.push("$l:${n.cfg.port}") }
+    } else {
+        let all = std.sys.Net.local_addrs() ?? []
+        for ip in all {
+            if is_tailnet(ip) && tailnet.is_empty() { tailnet.push("${ip.text()}:${n.cfg.port}") }
+            if is_private(ip) && local.len() < MAX_LOCAL { local.push("${ip.text()}:${n.cfg.port}") }
         }
     }
-    let want = if host.is_empty() { "" } else { "$host:${n.cfg.port}" }
-    if want == n.listening_on { return }
-    stop_listening(mut n)
-    if want.is_empty() { return }
+    if !n.has_tailnet && !tailnet.is_empty() {
+        for t in mut n.targets { if !t.is_local { t.next_ms = 0 } }
+    }
+    n.has_tailnet = !tailnet.is_empty()
+    let was = n.listening_on()
+    let was_local = local_doors(n)
+    let k: u64 = 0
+    while k < n.doors.len() {
+        let wanted = if n.doors[k].is_local { local.contains(n.doors[k].address) } else { tailnet.contains(n.doors[k].address) }
+        if wanted { k += 1 } else { shut(mut n, k) }
+    }
+    for a in tailnet { open_door(mut n, a, false) }
+    for a in local { open_door(mut n, a, true) }
+    if n.listening_on() != was { n.events.push(.Listening(n.listening_on())) }
+    let is_at = local_doors(n)
+    if is_at == was_local { return }
+    // On another network now. Tell everyone, and look for who is here.
+    for i in 0..n.conns.len() {
+        if n.conns[i].own is .Some(ip) {
+            let still = false
+            for a in is_at { if local_ip(n.cfg, a) == .Some(ip) { still = true } }
+            if !still { n.conns[i].dead = true }
+        }
+        if n.conns[i].stage != .Open { continue }
+        enqueue(mut n.conns[i], .Addresses(is_at.clone()))
+        flush(mut n, i)
+    }
+    for t in mut n.targets {
+        if !t.is_local { continue }
+        t.next_ms = 0
+        t.backoff_ms = 1_000
+    }
+}
+
+priv fn open_door(mut n: Node, address: str, is_local: bool) needs { Host } {
+    for d in n.doors { if d.address == address { return } }
     try {
-        let addr = std.sys.SocketAddr.parse(want)?
-        if !allowed(n.cfg, addr) { return }
+        let addr = std.sys.SocketAddr.parse(address)?
+        if !is_local && !allowed(n.cfg, addr) { return }
         let fd = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+        let on = try std.sys.Net.set_nonblocking(fd, true)
         let raw = std.os.into_raw(move fd)
-        n.listener = raw
-        n.listening_on = want.clone()
-        let borrowed = std.os.from_raw(raw)
-        let on = try std.sys.Net.set_nonblocking(borrowed, true)
-        let _ = std.os.into_raw(move borrowed)
-        std.sys.Poll.register(mut n.poll, raw, std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
-        if on.is_ok() { n.events.push(.Listening(want.clone())) }
+        let token = n.next_token
+        n.next_token += 1
+        n.doors.push(Door { fd: raw, token, address: address.clone(), is_local })
+        let watched = try std.sys.Poll.register(mut n.poll, raw, std.sys.Token { raw: token }, std.sys.Interest.of(.Readable))
+        if on.is_err() || watched.is_err() { shut(mut n, n.doors.len() - 1) }
     } catch {
-        std.sys.IoError { .. } => stop_listening(mut n)
+        std.sys.IoError { .. } => {}
         std.Malformed { .. } => {}
     }
 }
 
-priv fn new_conn(mut n: Node, raw: i32, stage: Stage, dialed: str, now: u64) -> bool needs { Host } {
+priv fn new_conn(mut n: Node, raw: i32, stage: Stage, dialed: str, remote: std.sys.Ipv4Addr, own: Option<std.sys.Ipv4Addr>, is_local: bool, now: u64) -> bool needs { Host } {
     let token = n.next_token
     n.next_token += 1
     let interest = if stage == .Connecting { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
@@ -414,6 +533,9 @@ priv fn new_conn(mut n: Node, raw: i32, stage: Stage, dialed: str, now: u64) -> 
     n.conns.push(Conn {
         fd: raw,
         token,
+        remote,
+        is_local,
+        own,
         stage,
         dialed: dialed.clone(),
         inbox: std.bytes.Bytes.new(),
@@ -429,9 +551,11 @@ priv fn new_conn(mut n: Node, raw: i32, stage: Stage, dialed: str, now: u64) -> 
     true
 }
 
-priv fn accept_all(mut n: Node, now: u64) needs { Host } {
+priv fn accept_all(mut n: Node, door: u64, now: u64) needs { Host } {
+    let is_local = n.doors[door].is_local
+    let own = local_ip(n.cfg, n.doors[door].address)
     for _ in 0..16u64 {
-        let listener = std.os.from_raw(n.listener)
+        let listener = std.os.from_raw(n.doors[door].fd)
         let got = try std.sys.Net.accept_nonblocking(listener)
         let _ = std.os.into_raw(move listener)
         match move got {
@@ -439,12 +563,23 @@ priv fn accept_all(mut n: Node, now: u64) needs { Host } {
                 // Linux delivers packets for the Tailscale address from any network card, so
                 // binding to it is not enough: check who is calling before reading a byte.
                 let caller = std.sys.Ipv4Addr.from_bits(std.os.peer_addr(fd) ?? 0)
-                if !allowed(n.cfg, std.sys.SocketAddr.v4(caller, 1)) {
+                let welcome = match own {
+                    .Some(ip) => is_same_network(ip, caller)
+                    .None => allowed(n.cfg, std.sys.SocketAddr.v4(caller, 1))
+                }
+                let strangers: u64 = 0
+                let same: u64 = 0
+                for c in n.conns {
+                    if !c.is_local || !c.dialed.is_empty() || c.stage == .Open || c.dead { continue }
+                    strangers += 1
+                    if c.remote == caller { same += 1 }
+                }
+                if !welcome || (is_local && (strangers >= MAX_STRANGERS || same >= MAX_FROM_ONE)) {
                     std.sys.Net.close_quiet(move fd)
                     continue
                 }
                 let raw = std.os.into_raw(move fd)
-                let _ = new_conn(mut n, raw, .WaitHello, "", now)
+                let _ = new_conn(mut n, raw, .WaitHello, "", caller, own, is_local, now)
             }
             .Err(_) => { return }
         }
@@ -453,7 +588,7 @@ priv fn accept_all(mut n: Node, now: u64) needs { Host } {
 
 priv fn add_target(mut n: Node, address: str, device_id: str) {
     for t in mut n.targets {
-        if t.address == address {
+        if !t.is_local && t.address == address {
             if t.device_id.is_empty() { t.device_id = device_id.clone() }
             t.retired = false
             return
@@ -469,6 +604,26 @@ priv fn is_open(n: Node, device_id: str) -> bool {
     false
 }
 
+/// Whether it is connected this way: over the local network, or over Tailscale.
+priv fn is_open_by(n: Node, device_id: str, is_local: bool) -> bool {
+    for c in n.conns {
+        if c.is_local == is_local && c.stage == .Open && !c.dead && c.peer.device_id == device_id { return true }
+    }
+    false
+}
+
+/// Whether there is nothing to gain from calling `t`.
+priv fn is_settled(n: Node, t: Target) -> bool {
+    if t.retired || is_dialing(n, t.address) { return true }
+    // Tailscale is also kept behind a local connection, so it can take over at once.
+    if !t.is_local { return !n.has_tailnet || (!t.device_id.is_empty() && is_open_by(n, t.device_id, false)) }
+    if is_open_by(n, t.device_id, true) { return true }
+    match local_ip(n.cfg, t.address) {
+        .Some(ip) => beside(n, ip) is .None
+        .None => true
+    }
+}
+
 priv fn is_dialing(n: Node, address: str) -> bool {
     for c in n.conns {
         if c.dialed == address && !c.dead { return true }
@@ -480,24 +635,24 @@ priv fn dial_due(mut n: Node, now: u64) needs { Host } {
     for i in 0..n.targets.len() {
         let address = n.targets[i].address.clone()
         let id = n.targets[i].device_id.clone()
-        if n.targets[i].retired || now < n.targets[i].next_ms { continue }
-        if is_dialing(n, address) || (!id.is_empty() && is_open(n, id)) { continue }
+        if now < n.targets[i].next_ms || is_settled(n, n.targets[i]) { continue }
         let wait = if is_awaited(n, id) { std.num.min(n.targets[i].backoff_ms, EAGER_MS) } else { n.targets[i].backoff_ms }
         n.targets[i].next_ms = now + wait
         n.targets[i].backoff_ms = std.num.min(wait * 2, MAX_BACKOFF_MS)
-        if !dial(mut n, address, now) { dial_failed(mut n, address) }
+        if !dial(mut n, address, n.targets[i].is_local, now) { dial_failed(mut n, address) }
     }
 }
 
-priv fn dial(mut n: Node, address: str, now: u64) -> bool needs { Host } {
+priv fn dial(mut n: Node, address: str, is_local: bool, now: u64) -> bool needs { Host } {
     try {
         let addr = std.sys.SocketAddr.parse(address)?
-        if !allowed(n.cfg, addr) { return false }
+        let .V4(remote) = addr.ip() else { return false }
+        if !(if is_local { is_local_ip(n.cfg, remote) } else { allowed(n.cfg, addr) }) { return false }
         let raw = match move std.sys.Net.connect_start(addr)? {
             .Connected { fd } => std.os.into_raw(move fd)
             .InProgress { fd } => std.os.into_raw(move fd)
         }
-        new_conn(mut n, raw, .Connecting, address, now)
+        new_conn(mut n, raw, .Connecting, address, remote, if is_local { beside(n, remote) } else { .None }, is_local, now)
     } catch {
         std.sys.IoError { .. } => false
         std.Malformed { .. } => false
@@ -506,7 +661,8 @@ priv fn dial(mut n: Node, address: str, now: u64) -> bool needs { Host } {
 
 priv fn dial_failed(mut n: Node, address: str) {
     for i in 0..n.targets.len() {
-        if n.targets[i].address == address && !n.targets[i].failed {
+        // Not being on the same network is no failure.
+        if n.targets[i].address == address && !n.targets[i].failed && !n.targets[i].is_local {
             n.targets[i].failed = true
             n.events.push(.Unreachable(address.clone()))
         }
@@ -565,9 +721,18 @@ priv fn on_readable(mut n: Node, i: u64, now: u64) needs { Host } {
     if n.conns[i].dead { return }
     let fd = std.os.from_raw(n.conns[i].fd)
     let ended = false
+    // Someone who hasn't proven who they are gets room for that and no more.
+    let most: u64 = match n.conns[i].stage {
+        .WaitHello => buddyclip.crypto.CLIENT_HELLO_LEN
+        .WaitReply => buddyclip.crypto.SERVER_HELLO_LEN
+        .WaitIdentity => MAX_FIRST_FRAME + buddyclip.crypto.TAG_LEN + 4
+        _ => std.u64.MAX
+    }
     // Bounded, so one device sending a photo can't starve the others.
     for _ in 0..16u64 {
-        let got = try std.sys.Net.recv_upto(fd, mut n.conns[i].inbox, 262_144)
+        let room = most - std.num.min(most, n.conns[i].inbox.len())
+        if room == 0 { break }
+        let got = try std.sys.Net.recv_upto(fd, mut n.conns[i].inbox, std.num.min(room, 262_144))
         match got {
             .Ok(k) => {
                 if k == 0 {
@@ -620,7 +785,8 @@ priv fn read_inbox(mut n: Node, i: u64, now: u64) needs { Host } {
     while !n.conns[i].dead && n.conns[i].inbox.len() - at >= 4 {
         let h = n.conns[i].inbox.view_range(at, at + 4)
         let size = (h[0].to_u64() << 24) | (h[1].to_u64() << 16) | (h[2].to_u64() << 8) | h[3].to_u64()
-        if size < buddyclip.crypto.TAG_LEN || size > buddyclip.protocol.MAX_FRAME + buddyclip.crypto.TAG_LEN {
+        let most = if n.conns[i].stage == .Open { buddyclip.protocol.MAX_FRAME } else { MAX_FIRST_FRAME }
+        if size < buddyclip.crypto.TAG_LEN || size > most + buddyclip.crypto.TAG_LEN {
             n.conns[i].dead = true
             return
         }
@@ -654,7 +820,7 @@ priv fn secured(mut n: Node, i: u64, move s: buddyclip.crypto.Session) {
         platform: n.cfg.platform.clone(),
         protocol_version: buddyclip.protocol.FEATURE_LEVEL,
         last_seen_clip_id: move last,
-        listen: if n.listening_on.is_empty() { .None } else { .Some(n.listening_on.clone()) },
+        listen: if n.listening_on().is_empty() { .None } else { .Some(n.listening_on()) },
     }))
 }
 
@@ -703,7 +869,15 @@ priv fn sweep(mut n: Node) needs { Host } {
         let dialed = n.conns[i].dialed.clone()
         let id = n.conns[i].peer.device_id.clone()
         let _ = try n.conns.swap_remove(i)
-        if was_open {
+        // It may still be here the other way.
+        if was_open && is_open(n, id) {
+            for o in mut n.outgoing {
+                if o.token == token { o.token = 0 }
+            }
+            for t in mut n.targets {
+                if t.device_id == id { t.next_ms = if t.is_local { buddyclip.channel.now_ms() + head_start(n.cfg.device_id, id) } else { 0 } }
+            }
+        } else if was_open {
             left = true
             n.away.retain { a => a.device_id != id }
             if n.away.len() >= MAX_AWAY { let _ = try n.away.remove(0) }
@@ -716,7 +890,7 @@ priv fn sweep(mut n: Node) needs { Host } {
                 tell(mut n, k, .Waiting)
             }
             for t in mut n.targets {
-                if t.device_id == id { t.next_ms = 0 }
+                if t.device_id == id { t.next_ms = if t.is_local { buddyclip.channel.now_ms() + head_start(n.cfg.device_id, id) } else { 0 } }
             }
         } else if !dialed.is_empty() {
             dial_failed(mut n, dialed)
@@ -727,14 +901,14 @@ priv fn sweep(mut n: Node) needs { Host } {
 
 // -- Messages -----------------------------------------------------------------------------------
 
-/// Where to send for `device_id`. Two devices that dialled each other at the same moment have
-/// two connections for a while; use the one heard from last.
+/// Where to send for `device_id`: over the local network if it is there. Two devices that dialled
+/// each other at the same moment have two connections for a while; use the one heard from last.
 priv fn route(n: Node, device_id: str) -> Option<u64> {
     let best: Option<u64> = .None
     for i in 0..n.conns.len() {
         if n.conns[i].stage != .Open || n.conns[i].dead || n.conns[i].peer.device_id != device_id { continue }
         let better = match best {
-            .Some(b) => n.conns[i].heard_ms > n.conns[b].heard_ms
+            .Some(b) => if n.conns[i].is_local != n.conns[b].is_local { n.conns[i].is_local } else { n.conns[i].heard_ms > n.conns[b].heard_ms }
             .None => true
         }
         if better { best = .Some(i) }
@@ -816,9 +990,11 @@ priv fn pump(mut n: Node, now: u64) needs { Host } {
             continue
         }
         let to = n.outgoing[k].to.clone()
-        // Stay on the connection it started on, while that one lives.
+        // Stay on the connection it started on, while that one lives and there is no shorter way.
         let on = index_of(n, n.outgoing[k].token)
-        let way = if on is .Some(c) && !n.conns[c].dead { on } else { route(n, to) }
+        let best = route(n, to)
+        let shorter = if on is .Some(c) && best is .Some(b) { n.conns[b].is_local && !n.conns[c].is_local && n.conns[b].level >= 3 } else { false }
+        let way = if on is .Some(c) && !n.conns[c].dead && !shorter { on } else { best }
         if way is .Some(i) && !busy.contains(to) {
             busy.push(to)
             if n.conns[i].level < 3 {
@@ -856,6 +1032,8 @@ priv fn send_pieces(mut n: Node, k: u64, i: u64, now: u64) {
         n.outgoing[k].sent = n.outgoing[k].acked
         n.outgoing[k].moved_ms = now
         n.outgoing[k].marks = []
+        // What was quick on one connection can choke another.
+        n.outgoing[k].window = FIRST_WINDOW
         tell(mut n, k, .Moving)
     }
     let total = n.outgoing[k].clip.payload.len()
@@ -879,8 +1057,8 @@ priv fn send_pieces(mut n: Node, k: u64, i: u64, now: u64) {
     }
 }
 
-/// The other side has `g.offset` bytes.
-priv fn got(mut n: Node, from: str, g: buddyclip.protocol.Got, now: u64) {
+/// The other side has `g.offset` bytes, it says on connection `token`.
+priv fn got(mut n: Node, from: str, g: buddyclip.protocol.Got, token: u64, now: u64) {
     for k in 0..n.outgoing.len() {
         if n.outgoing[k].to != from || n.outgoing[k].clip.meta.id != g.id { continue }
         let total = n.outgoing[k].clip.payload.len()
@@ -890,7 +1068,8 @@ priv fn got(mut n: Node, from: str, g: buddyclip.protocol.Got, now: u64) {
             let _ = try n.outgoing.remove(k)
             return
         }
-        if n.outgoing[k].token == 0 { return }
+        // An answer to what was sent before it moved to another connection.
+        if n.outgoing[k].token != token { return }
         n.outgoing[k].moved_ms = now
         if g.again || !n.outgoing[k].steady || g.offset > n.outgoing[k].sent {
             n.outgoing[k].steady = true
@@ -1034,7 +1213,8 @@ priv fn forget_until(mut n: Node, at_ms: u64, from: str) needs { Host } {
 /// Learns about devices, starts dialling new ones and passes the news on.
 priv fn learn(mut n: Node, entries: Vec<buddyclip.protocol.Known>, from: str) needs { Host } {
     let news: Vec<buddyclip.protocol.Known> = []
-    for e in entries {
+    for told in entries {
+        let e = told.clone()
         if e.device_id == n.cfg.device_id || e.device_id.is_empty() || e.port == 0 { continue }
         let addr = std.sys.SocketAddr.parse_ip(e.host, e.port) ?? std.sys.SocketAddr.unspecified(0)
         if !allowed(n.cfg, addr) { continue }
@@ -1044,6 +1224,8 @@ priv fn learn(mut n: Node, entries: Vec<buddyclip.protocol.Known>, from: str) ne
         }
         match at {
             .Some(i) => {
+                // Local addresses have a message of their own.
+                e.local = n.known[i].local.clone()
                 // Only the device itself may say it moved.
                 if n.known[i] == e || e.device_id != from { continue }
                 let old = "${n.known[i].host}:${n.known[i].port}"
@@ -1054,6 +1236,8 @@ priv fn learn(mut n: Node, entries: Vec<buddyclip.protocol.Known>, from: str) ne
             }
             .None => {
                 if n.known.len() >= MAX_KNOWN { continue }
+                e.local = clean(n.cfg, e.local)
+                for a in e.local { add_local_target(mut n, a, e.device_id, 0) }
                 n.known.push(e.clone())
             }
         }
@@ -1066,6 +1250,54 @@ priv fn learn(mut n: Node, entries: Vec<buddyclip.protocol.Known>, from: str) ne
         if n.conns[i].stage != .Open || n.conns[i].peer.device_id == from { continue }
         enqueue(mut n.conns[i], .Roster(news.clone()))
         flush(mut n, i)
+    }
+}
+
+/// Keeps what can be a local address.
+priv fn clean(cfg: Config, all: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in all {
+        if out.len() < MAX_LOCAL && local_ip(cfg, a) is .Some(_) && !out.contains(a) { out.push(a.clone()) }
+    }
+    out
+}
+
+/// Two devices that call each other at the same moment end up with two connections, so one of
+/// them waits a little.
+priv fn head_start(own: str, other: str) -> u64 { if own < other { 0 } else { 1_000 } }
+
+priv fn add_local_target(mut n: Node, address: str, device_id: str, next_ms: u64) {
+    for t in mut n.targets {
+        if t.is_local && t.address == address && t.device_id == device_id {
+            t.retired = false
+            t.next_ms = next_ms
+            t.backoff_ms = 1_000
+            return
+        }
+    }
+    n.targets.push(Target { address: address.clone(), is_local: true, device_id: device_id.clone(), next_ms })
+}
+
+/// `from` says where it is on its local network now.
+priv fn moved(mut n: Node, i: u64, from: str, all: Vec<str>, now: u64) {
+    let now_at = clean(n.cfg, all)
+    // It isn't at the other end of this connection any more. Nothing will come of waiting for it.
+    for k in 0..n.conns.len() {
+        if k == i || !n.conns[k].is_local || n.conns[k].peer.device_id != from { continue }
+        let there = false
+        for a in now_at {
+            if local_ip(n.cfg, a) is .Some(ip) && ip == n.conns[k].remote { there = true }
+        }
+        if !there { n.conns[k].dead = true }
+    }
+    n.targets.retain { t => !t.is_local || t.device_id != from || now_at.contains(t.address) }
+    let next_ms = now + head_start(n.cfg.device_id, from)
+    for a in now_at { add_local_target(mut n, a, from, next_ms) }
+    // Saved, so it works after a restart without Tailscale too.
+    for k in mut n.known {
+        if k.device_id != from || k.local == now_at { continue }
+        k.local = now_at.clone()
+        n.events.push(.KnownChanged)
     }
 }
 
@@ -1087,6 +1319,7 @@ priv fn introduced(mut n: Node, i: u64, id: buddyclip.protocol.Identity) needs {
         return
     }
     let level = id.protocol_version
+    let is_new = !is_open(n, id.device_id)
     n.conns[i].stage = .Open
     n.conns[i].level = level
     n.conns[i].peer = Peer {
@@ -1096,17 +1329,21 @@ priv fn introduced(mut n: Node, i: u64, id: buddyclip.protocol.Identity) needs {
         can_beam: level >= 2,
     }
     for t in mut n.targets {
-        if t.address == dialed {
+        if t.address == dialed && t.is_local && t.device_id != id.device_id {
+            // The router gave this address to another device. It will say where it is now.
+            t.retired = true
+        } else if t.address == dialed {
             t.device_id = id.device_id.clone()
             t.backoff_ms = 1_000
             t.failed = false
         }
     }
-    n.events.push(.PeersChanged)
+    if is_new { n.events.push(.PeersChanged) }
 
     let we_called = !dialed.is_empty()
     if n.cleared_ms > 0 { enqueue(mut n.conns[i], .HistoryClear(n.cleared_ms)) }
     enqueue(mut n.conns[i], .Roster(n.known.clone()))
+    enqueue(mut n.conns[i], .Addresses(local_doors(n)))
     if level >= 2 || we_called { enqueue(mut n.conns[i], sync_request(n)) }
     if level < 2 {
         let waiting = std.mem.replace(mut n.unsent, .None)
@@ -1117,7 +1354,7 @@ priv fn introduced(mut n: Node, i: u64, id: buddyclip.protocol.Identity) needs {
     // 0.1.x computers don't say where they listen, but we just called one there.
     let at: str = match id.listen {
         .Some(a) => a.clone()
-        .None => dialed.clone()
+        .None => if n.conns[i].is_local { "" } else { dialed.clone() }
     }
     let addr = std.sys.SocketAddr.parse(at) ?? std.sys.SocketAddr.unspecified(0)
     if addr.port() != 0 {
@@ -1147,9 +1384,9 @@ priv fn on_message(mut n: Node, i: u64, move m: buddyclip.protocol.Message, now:
             accept_clip(mut n, move clip, from, false, now, began)
         }
         .Piece { head, bytes } => take_piece(mut n, i, from, move head, bytes, now)
-        .Got(g) => got(mut n, from, g, now)
+        .Got(g) => got(mut n, from, g, n.conns[i].token, now)
         // How versions before 0.3 say a clip is there.
-        .ClipAck(id) => got(mut n, from, buddyclip.protocol.Got { id: move id, offset: WHOLE }, now)
+        .ClipAck(id) => got(mut n, from, buddyclip.protocol.Got { id: move id, offset: WHOLE }, n.conns[i].token, now)
         .ClipOffer(id) => {
             if !has_seen(n, id) { enqueue(mut n.conns[i], .ClipWant(id.clone())) }
         }
@@ -1175,6 +1412,7 @@ priv fn on_message(mut n: Node, i: u64, move m: buddyclip.protocol.Message, now:
         // A clear dated in the future would swallow clips nobody has copied yet.
         .HistoryClear(at) => forget_until(mut n, std.num.min(at, now), from)
         .Roster(entries) => learn(mut n, entries, from)
+        .Addresses(all) => moved(mut n, i, from, all, now)
         .Beam(signal) => n.events.push(.BeamSignal { from: move from, signal: signal.clamped() })
         .Ping(ms) => enqueue(mut n.conns[i], .Pong(ms))
         .Pong(_) | .Identify(_) | .Failed(_) | .Unknown(_) => {}

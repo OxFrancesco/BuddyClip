@@ -31,3 +31,5 @@ jobs:
       - run: cd blood && blood build linux -o ../buddyclip && tests/setup.sh ../buddyclip
       - name: A photo over bad Wi-Fi
         run: blood/tests/slow.sh ./buddyclip
+      - name: Wi-Fi first, Tailscale behind it
+        run: blood/tests/local_network.sh ./buddyclip

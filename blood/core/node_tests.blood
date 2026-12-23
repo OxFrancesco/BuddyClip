@@ -147,3 +147,36 @@ test "sending the same thing again sends it again, and pieces from a lost connec
         for n in mut all { n.close() }
     }
 }
+
+priv fn at_home(name: str, port: u16, calls: Vec<str>, local: str) -> Node needs { Host } fails { std.sys.IoError } {
+    Node.open(Config {
+        key: KEY,
+        device_id: name.clone(),
+        device_name: name.clone(),
+        platform: "test",
+        port,
+        seeds: calls.clone(),
+        address: .Some("127.0.0.1"),
+        local: [local.clone()],
+        allow_loopback: true,
+    })?
+}
+
+test "devices on one network talk directly, and the other way takes over when that ends" {
+    provide { Live } {
+        let all: Vec<Node> = [at_home("laptop", 19505, [], "127.0.1.1")?, at_home("phone", 19506, ["127.0.0.1:19505"], "127.0.1.2")?]
+        let seen: Vec<Vec<Event>> = [[], []]
+        run(mut all, mut seen, 1_500)?
+        for n in all { assert n.peers().len() == 1 && n.peers()[0].is_local }
+
+        // The phone leaves. The laptop hears it over Tailscale and doesn't wait for a timeout.
+        all[1].cfg.local = []
+        all[1].reconnect()
+        run(mut all, mut seen, 60)?
+        for n in all { assert n.peers().len() == 1 && !n.peers()[0].is_local }
+        assert all[0].share(text("ciao", "laptop", "c1")?)
+        run(mut all, mut seen, 60)?
+        assert clips(seen[1]) == ["c1"]
+        for n in mut all { n.close() }
+    }
+}

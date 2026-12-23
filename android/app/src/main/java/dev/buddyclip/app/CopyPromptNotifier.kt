@@ -87,19 +87,25 @@ object CopyPromptNotifier {
         )
     }
 
+    /** Shares the clipboard without opening the app. */
+    fun shareIntent(ctx: Context): PendingIntent = PendingIntent.getActivity(
+        ctx,
+        31,
+        Intent(ctx, SendClipboardActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        },
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+    )
+
+    /** One line with a Share button that is there without unfolding the notification. */
+    fun shareRow(ctx: Context, text: String) = RemoteViews(ctx.packageName, R.layout.notification_status).apply {
+        setTextViewText(R.id.notif_status_text, text)
+        setOnClickPendingIntent(R.id.notif_send_btn, shareIntent(ctx))
+    }
+
     private fun build(ctx: Context) = run {
-        val sendIntent = PendingIntent.getActivity(
-            ctx,
-            31,
-            Intent(ctx, SendClipboardActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-        val views = RemoteViews(ctx.packageName, R.layout.notification_status).apply {
-            setTextViewText(R.id.notif_status_text, "Send what you copied?")
-            setOnClickPendingIntent(R.id.notif_send_btn, sendIntent)
-        }
+        val sendIntent = shareIntent(ctx)
+        val views = shareRow(ctx, "Send what you copied?")
         NotificationCompat.Builder(ctx, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_tile_clipboard)
             .setColor(BRAND_CORAL)

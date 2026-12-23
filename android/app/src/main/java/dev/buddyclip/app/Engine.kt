@@ -14,6 +14,7 @@ data class KnownDevice(
     val platform: String,
     val host: String,
     val port: Int,
+    val local: List<String> = emptyList(),
 )
 
 @Serializable

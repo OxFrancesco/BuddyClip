@@ -14,7 +14,7 @@
         android:layout_weight="1"
         android:ellipsize="end"
         android:singleLine="true"
-        android:text="Disconnected"
+        android:text=""
         android:textSize="15sp" />
 
     <TextView
@@ -29,7 +29,7 @@
         android:paddingEnd="12dp"
         android:paddingBottom="6dp"
         android:singleLine="true"
-        android:text="Send Clipboard"
+        android:text="Share"
         android:textColor="#000000"
         android:textSize="12sp"
         android:textStyle="bold" />

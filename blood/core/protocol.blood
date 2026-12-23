@@ -5,7 +5,7 @@
 /// only go to devices that announce the feature level that brought them.
 namespace buddyclip.protocol
 
-pub const FEATURE_LEVEL: u8 = 3
+pub const FEATURE_LEVEL: u8 = 4
 pub const DEFAULT_PORT: u16 = 9455
 /// 16 MiB, enough for a phone photo or a full-screen PNG.
 pub const MAX_PAYLOAD: u64 = 16_777_216
@@ -27,6 +27,7 @@ const T_WANT: u8 = 0x12
 const T_BEAM: u8 = 0x13
 const T_PIECE: u8 = 0x14
 const T_GOT: u8 = 0x15
+const T_ADDRESSES: u8 = 0x16
 
 @derive(std.Json, Eq, Show)
 pub struct Identity {
@@ -46,6 +47,8 @@ pub struct Known {
     pub platform: str
     pub host: str
     pub port: u16
+    /// Where it was last reachable on its local network, as `HOST:PORT`.
+    @std.Json(omit_empty) pub local: Vec<str> = []
 }
 
 @derive(std.Json, Eq, Show)
@@ -157,6 +160,8 @@ pub enum Message {
     Beam(Beam)
     Piece { head: Piece, bytes: Vec<u8> }
     Got(Got)
+    /// Where this device can be called on the network it is on, as `HOST:PORT`. Empty when nowhere.
+    Addresses(Vec<str>)
     /// From a newer version. Ignored.
     Unknown(u8)
 }
@@ -174,6 +179,7 @@ pub enum Error {
 /// The lowest feature level that understands `m`.
 pub fn Message.level(m: Message) -> u8 {
     match m {
+        .Addresses(_) => 4
         .Piece { .. } | .Got(_) => 3
         .Roster(_) | .ClipOffer(_) | .ClipWant(_) | .Beam(_) | .Unknown(_) => 2
         _ => 1
@@ -283,6 +289,7 @@ pub fn Message.encode(m: Message, mut out: std.bytes.Bytes) fails { Error } {
             out.push_bytes(bytes)
         }
         .Got(g) => put_json(mut out, T_GOT, g)
+        .Addresses(all) => put_json(mut out, T_ADDRESSES, all)
         .Unknown(_) => { fail .BadJson }
     }
 }
@@ -354,6 +361,7 @@ pub fn Message.decode(frame: [u8]) -> Message fails { Error } {
         T_BEAM => .Beam(get_json<Beam>(body)?)
         T_PIECE => get_piece(body)?
         T_GOT => .Got(get_json<Got>(body)?)
+        T_ADDRESSES => .Addresses(get_json<Vec<str>>(body)?)
         other => .Unknown(other)
     }
 }

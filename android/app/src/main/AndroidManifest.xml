@@ -117,14 +117,14 @@
             </intent-filter>
         </receiver>
 
-        <!-- Persistent encrypted tailnet sync service -->
+        <!-- Keeps the encrypted connection to the other devices -->
         <service
             android:name=".BuddyClipSyncService"
             android:exported="false"
             android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Maintains a persistent end-to-end encrypted clipboard synchronization channel over the user's private Tailscale tailnet" />
+                android:value="Maintains a persistent end-to-end encrypted clipboard synchronization channel over the user's local network or private Tailscale tailnet" />
         </service>
 
         <!-- Detects copies so the Send Clipboard notification can appear for 10 seconds -->

@@ -1,6 +1,6 @@
 # BuddyClip
 
-BuddyClip shares one clipboard between your Linux computer and your Android phone over Tailscale. Devices connect directly with no account and no central server. See [clip.buddytools.org](https://clip.buddytools.org).
+BuddyClip shares one clipboard between your Linux computer and your Android phone over your local network or Tailscale. Devices connect directly with no account and no central server. See [clip.buddytools.org](https://clip.buddytools.org).
 
 This app is experimental. BuddyClip implements its encryption in Blood, and nobody has audited it.
 
@@ -8,9 +8,10 @@ This app is experimental. BuddyClip implements its encryption in Blood, and nobo
 
 Copy text or a picture on Linux and paste it on your phone.
 
-From Android, you can send items to your computer in four ways:
+From Android, you can send items to your computer in five ways:
 - Share text, pictures or files to BuddyClip from any app.
 - Select text anywhere and choose BuddyClip.
+- Tap the "Share" button on the permanent notification to share your clipboard without opening the app.
 - Tap the "Send clipboard" Quick Settings tile.
 - Hold a picture, file or clip inside the app and drag it off the side of the screen.
 
@@ -21,6 +22,8 @@ From Linux, run `buddyclip beam FILE` to send a file to your phone. Files save t
 Photos you send from the phone are resized to at most 2048 pixels, so they arrive faster. Choose a photo under Files to send the original. If the connection drops, a transfer continues where it stopped.
 
 BuddyClip uses Bluetooth to detect nearby paired devices and show the closest one as your target in the Android app. To turn Bluetooth off on Linux, add `bluetooth = false` to `~/.config/buddyclip/config.toml`.
+
+When your devices are on the same local network over Wi-Fi or cable, they connect directly. Tailscale stays connected behind the local connection and takes over when they are on different networks or the local connection drops. A transfer continues where it stopped when the route changes. You still need Tailscale to pair and across different networks, though paired devices on the same network also work while Tailscale is off if their local addresses have not changed since they last talked. Both devices try to connect to each other on TCP port 9455, so a firewall on one device is not a problem. `buddyclip status` shows whether each device is connected over the local network or Tailscale. To make a Linux computer use only Tailscale, set `bind_ip` to its Tailscale address in `~/.config/buddyclip/config.toml`.
 
 ## Requirements
 
@@ -72,7 +75,7 @@ If a device has a Tailscale tag, allow TCP port 9455 to your other devices in yo
 
 ## Security
 
-Every connection runs an X25519 key exchange authenticated with your shared 256-bit key and BLAKE3, then encrypts frames with XChaCha20-Poly1305. BuddyClip only accepts Tailscale addresses.
+Every connection runs an X25519 key exchange authenticated with your shared 256-bit key and BLAKE3, then encrypts frames with XChaCha20-Poly1305. Local network and Tailscale connections use the same encryption. BuddyClip accepts connections only from Tailscale addresses and from private addresses on the same local network. It never accepts public addresses, and a device without your key cannot connect.
 
 History holds up to 25 items in memory. BuddyClip skips clips that password managers mark as private. On Android, the app encrypts your key with the Android Keystore.
 

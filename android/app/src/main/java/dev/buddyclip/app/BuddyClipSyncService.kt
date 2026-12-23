@@ -44,7 +44,9 @@ class BuddyClipSyncService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val quiet = notification("Sharing your clipboard", STATUS).setPriority(NotificationCompat.PRIORITY_MIN).build()
+        val row = CopyPromptNotifier.shareRow(this, "Your clipboard")
+        val quiet = notification("Your clipboard", STATUS).setPriority(NotificationCompat.PRIORITY_LOW)
+            .setStyle(NotificationCompat.DecoratedCustomViewStyle()).setCustomContentView(row).setCustomBigContentView(row).build()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(STATUS_ID, quiet, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         } else {
@@ -79,20 +81,21 @@ class BuddyClipSyncService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     /**
-     * Reconnects when a network or the VPN appears. Not on every change to one: Android reports
+     * Reconnects when a network or the VPN appears or goes away. Not on every change to one: Android reports
      * those every few seconds, and 0.1.x dropped its connection each time.
      */
     private fun watchNetwork() {
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) = SyncRepository.reconnect()
+            override fun onLost(network: Network) = SyncRepository.reconnect()
         }
         val any = NetworkRequest.Builder().removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build()
         runCatching { cm.registerNetworkCallback(any, callback) }.onSuccess { watching = callback }
     }
 
     companion object {
-        private const val STATUS = "buddyclip_status_v3"
+        private const val STATUS = "buddyclip_status_v4"
         private const val CLIPS = "buddyclip_clips"
         private const val SENDING = "buddyclip_sending"
         private const val STATUS_ID = 1001
@@ -160,14 +163,14 @@ class BuddyClipSyncService : Service() {
 
         private fun channels(context: Context) {
             val nm = context.getSystemService(NotificationManager::class.java) ?: return
-            listOf("buddyclip_status", "buddyclip_status_v2").forEach(nm::deleteNotificationChannel)
+            listOf("buddyclip_status", "buddyclip_status_v2", "buddyclip_status_v3").forEach(nm::deleteNotificationChannel)
             fun quiet(id: String, name: String, importance: Int, about: String) = NotificationChannel(id, name, importance).apply {
                 description = about
                 setSound(null, null)
                 enableVibration(false)
                 setShowBadge(false)
             }
-            nm.createNotificationChannel(quiet(STATUS, "Background sync", NotificationManager.IMPORTANCE_MIN, "Android requires this while BuddyClip stays connected. You can turn it off."))
+            nm.createNotificationChannel(quiet(STATUS, "Share button", NotificationManager.IMPORTANCE_LOW, "Shares your clipboard without opening BuddyClip. You can turn it off."))
             nm.createNotificationChannel(quiet(SENDING, "Sending", NotificationManager.IMPORTANCE_LOW, "Progress of what you send from other apps"))
             nm.createNotificationChannel(quiet(CLIPS, "Arrivals", NotificationManager.IMPORTANCE_DEFAULT, "When something arrives from another device"))
         }

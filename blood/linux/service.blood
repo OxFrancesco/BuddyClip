@@ -339,7 +339,8 @@ priv fn answer(mut r: Running, move p: buddyclip.local.Packet) -> (buddyclip.loc
         text.push(if at.is_empty() { "Tailscale is off\n" } else { "Listening on $at\n" })
         text.push("${r.sent} sent, ${r.received} received\n")
         for d in r.node.peers() {
-            let note = if d.can_beam { "" } else { ", needs an update to beam" }
+            let way = if d.is_local { ", local network" } else { ", Tailscale" }
+            let note = if d.can_beam { way } else { "$way, needs an update to beam" }
             text.push("Connected: ${d.device_name} (${d.platform}$note)\n")
         }
         return (say(text), move none)
@@ -456,7 +457,7 @@ pub fn run(move settings: buddyclip.settings.Settings, folder: str, socket: str,
         let events = r.node.take_events()
         for e in events {
             match e {
-                .Listening(at) => log("listening on $at")
+                .Listening(at) => log(if at.is_empty() { "Tailscale is off" } else { "listening on $at" })
                 .PeersChanged => {
                     let names: str = ""
                     for d in r.node.peers() { names.push(" ${d.device_name}") }

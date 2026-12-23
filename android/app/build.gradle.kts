@@ -14,8 +14,8 @@ android {
         applicationIdSuffix = findProperty("idSuffix") as String?
         minSdk = 28
         targetSdk = 36
-        versionCode = 8
-        versionName = "0.2.1"
+        versionCode = 9
+        versionName = "0.2.2"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
