@@ -91,6 +91,19 @@ test "a large clip arrives whole while both sides keep talking" {
     }
 }
 
+test "a caller that is put off comes back on time, however long it was told to wait" {
+    provide { Live } {
+        // Nobody answers at first. The phone's loop is willing to sleep for a minute.
+        let phone = device("phone", 19486, ["127.0.0.1:19485"])?
+        phone.step(1)?
+        phone.step(1)?
+        let began = std.sys.Clock.now()
+        phone.step(60_000)?
+        assert (std.sys.Clock.now() - began) < 3_000_000_000
+        phone.close()
+    }
+}
+
 test "a stranger with another key never gets in, and offline copies arrive later" {
     provide { Live } {
         let stranger = Node.open(Config { key: buddyclip.crypto.Key { bytes: [1; 32] }, device_id: "stranger", device_name: "x", platform: "test", port: 19477, seeds: ["127.0.0.1:19475"], address: .Some("127.0.0.1"), allow_loopback: true })?

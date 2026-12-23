@@ -8,7 +8,8 @@
 /// `Node.take_events`, and wakes the loop from another thread through the poller's waker.
 namespace buddyclip.node
 
-const HELLO_TIMEOUT_MS: u64 = 8_000
+/// Tailscale links stall now and then. A fresh attempt gets through sooner than a stuck one.
+const HELLO_TIMEOUT_MS: u64 = 4_000
 const PING_MS: u64 = 25_000
 /// Two missed pings and some slack.
 const SILENCE_MS: u64 = 65_000
@@ -236,7 +237,7 @@ pub fn Node.step(mut n: Node, timeout_ms: u64) needs { Host } fails { std.sys.Io
     keep_listening(mut n, now)
     dial_due(mut n, now)
     let ready = std.mem.replace(mut n.ready, [])
-    let _ = std.sys.Poll.wait(mut n.poll, mut ready, .Some(timeout_ms * 1_000_000))?
+    let _ = std.sys.Poll.wait(mut n.poll, mut ready, .Some(patience(n, now, timeout_ms) * 1_000_000))?
     let after = buddyclip.channel.now_ms()
     for e in ready {
         if e.token == std.sys.WAKE_TOKEN { continue }
@@ -256,6 +257,19 @@ pub fn Node.step(mut n: Node, timeout_ms: u64) needs { Host } fails { std.sys.Io
     n.ready = move ready
     watch_the_clock(mut n, after)
     sweep(mut n)
+}
+
+/// How long there is really nothing to do: `limit_ms`, or less when a retry or a timeout is due.
+priv fn patience(n: Node, now: u64, limit_ms: u64) -> u64 {
+    let until = std.num.min(now + limit_ms, std.num.max(n.check_address_ms, now))
+    for c in n.conns {
+        if c.stage != .Open { until = std.num.min(until, c.opened_ms + HELLO_TIMEOUT_MS + 1) }
+    }
+    for t in n.targets {
+        if t.retired || is_dialing(n, t.address) || (!t.device_id.is_empty() && is_open(n, t.device_id)) { continue }
+        until = std.num.min(until, t.next_ms)
+    }
+    if until > now { until - now } else { 1 }
 }
 
 // -- Connections --------------------------------------------------------------------------------

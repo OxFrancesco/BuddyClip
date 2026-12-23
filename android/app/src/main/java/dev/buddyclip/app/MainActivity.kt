@@ -278,7 +278,10 @@ private fun Machine(hand: BeamHand) {
     var choosing by remember { mutableStateOf(false) }
     val aim = remember(near, devices, hand.chosen) { hand.aim() ?: devices.firstOrNull() }
     val name = aim?.name ?: config.hostName.ifBlank { config.known.firstOrNull()?.name ?: "No device" }
-    val outline by animateColorAsState(if (aim != null) c.success else c.destructive, tween(180, easing = Look.EaseOut), label = "status")
+    // A short drop or a fresh start isn't a failure yet.
+    var lost by remember { mutableStateOf(false) }
+    LaunchedEffect(aim == null) { if (aim == null) delay(3_000); lost = aim == null }
+    val outline by animateColorAsState(if (lost && aim == null) c.destructive else if (aim == null) c.input else c.success, tween(180, easing = Look.EaseOut), label = "status")
     Box {
         Row(
             Modifier.clip(Corner).border(1.5.dp, outline, Corner)
