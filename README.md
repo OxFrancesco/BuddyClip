@@ -33,7 +33,7 @@ BuddyClip does not support Mac or iPhone yet.
 On Linux, install the binary and pair your devices:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/OxFrancesco/BuddyClip/main/install.sh | bash
+curl -fsSL https://clip.buddytools.org/install | bash
 buddyclip pair
 ```
 

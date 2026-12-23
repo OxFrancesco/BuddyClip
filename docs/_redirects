@@ -1,0 +1,2 @@
+# The short install link always serves the newest installer from the main branch.
+/install https://raw.githubusercontent.com/OxFrancesco/BuddyClip/main/install.sh 302

@@ -13,7 +13,7 @@ BuddyClip 0.2.0 lets you drag pictures, files and clips off your phone screen st
 On Linux, run the installer again. It restarts the service, and your key and pairing stay in place:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/OxFrancesco/BuddyClip/main/install.sh | bash
+curl -fsSL https://clip.buddytools.org/install | bash
 ```
 
 On Android, uninstall 0.1, download [BuddyClip.apk](https://github.com/OxFrancesco/BuddyClip/releases/latest/download/BuddyClip.apk), install it, and tap "Scan a code from another device" to pair again. Android blocks installing 0.2 over 0.1 because 0.1 releases used throwaway signing keys. Starting with 0.2, releases share one permanent key so future updates install normally.
@@ -22,6 +22,6 @@ Version 0.2 still syncs clipboards with 0.1.x devices. The beam only works betwe
 
 ## Install and requirements
 
-New Linux installs need `curl -fsSL https://raw.githubusercontent.com/OxFrancesco/BuddyClip/main/install.sh | bash` followed by `buddyclip pair`. Both devices need Tailscale on the same account.
+New Linux installs need `curl -fsSL https://clip.buddytools.org/install | bash` followed by `buddyclip pair`. Both devices need Tailscale on the same account.
 
 Version 0.2.0 replaces the Rust engine and Linux app with [Blood](https://github.com/anomalyco/blood) 0.0.19. Linux binaries run on Intel, AMD and ARM with glibc 2.34 or newer, and the Android APK runs on ARM64 with Android 9 or later.

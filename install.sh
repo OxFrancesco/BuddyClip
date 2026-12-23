@@ -25,8 +25,8 @@ while [[ $# -gt 0 ]]; do
 BuddyClip Linux installer
 
 Usage:
-  curl -fsSL https://raw.githubusercontent.com/OxFrancesco/BuddyClip/main/install.sh | bash
-  curl -fsSL https://raw.githubusercontent.com/OxFrancesco/BuddyClip/main/install.sh | bash -s -- --service
+  curl -fsSL https://clip.buddytools.org/install | bash
+  curl -fsSL https://clip.buddytools.org/install | bash -s -- --service
 
 Options:
   --version <tag>   Install a specific release tag (default: latest)
