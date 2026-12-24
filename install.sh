@@ -118,5 +118,5 @@ elif [[ "$UPDATED" -eq 0 ]]; then
   echo ""
   echo "Now run: buddyclip pair"
   echo "It sets this computer up and shows a code. Scan it with the Android app:"
-  echo "  https://github.com/$REPO/releases/latest/download/BuddyClip.apk"
+  echo "  https://clip.buddytools.org/BuddyClip.apk"
 fi

@@ -1,8 +1,11 @@
 {
   "name": "buddyclip-site",
   "compatibility_date": "2026-10-01",
+  "main": "./site/worker.js",
   "assets": {
     "directory": "./docs",
+    "binding": "ASSETS",
+    "run_worker_first": ["/BuddyClip.apk"],
     "not_found_handling": "404-page",
     "html_handling": "auto-trailing-slash"
   },

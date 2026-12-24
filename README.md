@@ -44,7 +44,7 @@ buddyclip pair
 
 The first `buddyclip pair` creates your key, installs and starts the systemd user service so BuddyClip launches with your desktop, and prints a QR code.
 
-On Android, download [BuddyClip.apk](https://github.com/OxFrancesco/BuddyClip/releases/latest/download/BuddyClip.apk), open the app, and tap "Scan a code from another device" to scan the QR code on your computer.
+On Android, download [BuddyClip.apk](https://clip.buddytools.org/BuddyClip.apk), open the app, and tap "Scan a code from another device" to scan the QR code on your computer.
 
 ## Update from 0.1
 
